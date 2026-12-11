@@ -158,8 +158,24 @@ bool q4_gr_fast_active() noexcept {
 }
 
 __device__ __forceinline__ int load_int_b2(const void* x, int i32) {
+#if defined(__HIP_PLATFORM_AMD__)
+    int v;
+    __builtin_memcpy(&v, static_cast<const char*>(x) + (size_t) i32 * 4u, sizeof(v));
+    return v;
+#else
     const uint16_t* x16 = reinterpret_cast<const uint16_t*>(x);
     return (int) ((uint32_t) x16[2 * i32 + 0] | ((uint32_t) x16[2 * i32 + 1] << 16));
+#endif
+}
+
+__device__ __forceinline__ int2 load_int2_b2(const void* x, int i32) {
+#if defined(__HIP_PLATFORM_AMD__)
+    int2 v;
+    __builtin_memcpy(&v, static_cast<const char*>(x) + (size_t) i32 * 4u, sizeof(v));
+    return v;
+#else
+    return make_int2(load_int_b2(x, i32), load_int_b2(x, i32 + 1));
+#endif
 }
 
 __device__ __forceinline__ void q4_k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
@@ -283,6 +299,47 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
 
     float ss = 0.0f;
+    if constexpr (!QUANT) {
+        if (n_embd <= 2048 && (n_embd & 3) == 0) {
+            const int n4 = n_embd >> 2;
+            float4* r4 = reinterpret_cast<float4*>(r_row);
+            float4* xn4 = reinterpret_cast<float4*>(xn_row);
+            const float4* wn4 = reinterpret_cast<const float4*>(wn);
+            const float4* bo4 = WRITE_PREV ? reinterpret_cast<const float4*>(bo) : nullptr;
+            float4 cached4[2];
+            int k = 0;
+            for (int i = tid; i < n4; i += 256, ++k) {
+                float4 v = r4[i];
+                if constexpr (WRITE_PREV) {
+                    const float4 b4 = bo4[i];
+                    v.x = fmaf(b4.x, gw, v.x);
+                    v.y = fmaf(b4.y, gw, v.y);
+                    v.z = fmaf(b4.z, gw, v.z);
+                    v.w = fmaf(b4.w, gw, v.w);
+                    r4[i] = v;
+                }
+                cached4[k] = v;
+                ss = fmaf(v.x, v.x, ss);
+                ss = fmaf(v.y, v.y, ss);
+                ss = fmaf(v.z, v.z, ss);
+                ss = fmaf(v.w, v.w, ss);
+            }
+            const float total_ss = block_sum_256(ss, part);
+            const float inv = rsqrtf(total_ss / float(n_embd) + eps);
+            k = 0;
+            for (int i = tid; i < n4; i += 256, ++k) {
+                const float4 w4 = __ldg(wn4 + i);
+                const float4 v = cached4[k];
+                float4 o;
+                o.x = v.x * inv * w4.x;
+                o.y = v.y * inv * w4.y;
+                o.z = v.z * inv * w4.z;
+                o.w = v.w * inv * w4.w;
+                xn4[i] = o;
+            }
+            return;
+        }
+    }
     if (n_embd <= 2048) {
         // Cache each thread's up-to-8 elements in registers (eliminates the second DRAM read of r_row).
         float cached[8];
@@ -333,6 +390,141 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
 }
 
+// Fused per-stream RMSNorm + bit-exact i8_mma activation quantization (mqx) for MMQ int8 prefill.
+// Matches i8m_quantize4_kernel in i8_mma.cuh bit-for-bit, eliminating a full 32 MB gr_xn_ DRAM read.
+template <bool WRITE_PREV>
+__global__ void __launch_bounds__(256)
+q4_gr_norm_i8m_kernel(float* r, const float* block_out,
+                      const float* prev_inject, const float* __restrict__ w_norm,
+                      float* xn, uint32_t* __restrict__ q_out,
+                      float* __restrict__ d_out, float* __restrict__ ds_out,
+                      int n_embd, int hc, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const int n4 = n_embd >> 2;
+    const int nb = n_embd >> 5;
+    const size_t row_off = ((size_t) t * hc + c) * n_embd;
+    const size_t w_off = (size_t) c * n_embd;
+    float4* r4 = reinterpret_cast<float4*>(r + row_off);
+    float4* xn4 = reinterpret_cast<float4*>(xn + row_off);
+    const float4* wn4 = reinterpret_cast<const float4*>(w_norm + w_off);
+
+    float gw = 0.0f;
+    const float4* bo4 = nullptr;
+    if constexpr (WRITE_PREV) {
+        gw = 2.0f * q4_sigmoid(prev_inject[(size_t) t * hc + c] / float(hc));
+        bo4 = reinterpret_cast<const float4*>(block_out + (size_t) t * n_embd);
+    }
+
+    float ss = 0.0f;
+    float4 cached4[2];
+    int k = 0;
+    for (int i = tid; i < n4; i += 256, ++k) {
+        float4 v = r4[i];
+        if constexpr (WRITE_PREV) {
+            const float4 b4 = bo4[i];
+            v.x = fmaf(b4.x, gw, v.x);
+            v.y = fmaf(b4.y, gw, v.y);
+            v.z = fmaf(b4.z, gw, v.z);
+            v.w = fmaf(b4.w, gw, v.w);
+            r4[i] = v;
+        }
+        cached4[k] = v;
+        ss = fmaf(v.x, v.x, ss);
+        ss = fmaf(v.y, v.y, ss);
+        ss = fmaf(v.z, v.z, ss);
+        ss = fmaf(v.w, v.w, ss);
+    }
+    const float total_ss = block_sum_256(ss, part);
+    const float inv = rsqrtf(total_ss / float(n_embd) + eps);
+
+    uint32_t* qb = q_out + (size_t) b * n4;
+    float* db = d_out + (size_t) b * nb;
+    float* dsb = ds_out + (size_t) b * nb;
+    k = 0;
+    for (int i0 = 0; i0 < n4; i0 += 256, ++k) {
+        const int i = i0 + tid;
+        const bool in = i < n4;
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (in) {
+            const float4 w4 = __ldg(wn4 + i);
+            const float4 v = cached4[k];
+            o.x = v.x * inv * w4.x;
+            o.y = v.y * inv * w4.y;
+            o.z = v.z * inv * w4.z;
+            o.w = v.w * inv * w4.w;
+            xn4[i] = o;
+        }
+        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d_inv = 127.0f / amax;
+        const int c0 = amax == 0.0f ? 0 : (int) roundf(o.x * d_inv);
+        const int c1 = amax == 0.0f ? 0 : (int) roundf(o.y * d_inv);
+        const int c2 = amax == 0.0f ? 0 : (int) roundf(o.z * d_inv);
+        const int c3 = amax == 0.0f ? 0 : (int) roundf(o.w * d_inv);
+        int sum = c0 + c1 + c2 + c3;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        if (!in) continue;
+        qb[i] = (uint32_t) (c0 & 255) | ((uint32_t) (c1 & 255) << 8) | ((uint32_t) (c2 & 255) << 16) |
+                ((uint32_t) (c3 & 255) << 24);
+        if ((tid & 7) == 0) {
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+            db[i >> 3] = scale;
+            dsb[i >> 3] = scale * (float) sum;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_gr_split_silu_i8m_kernel(const float* __restrict__ in, float* __restrict__ lo,
+                            int8_t* __restrict__ q_out, float* __restrict__ d_out, float* __restrict__ ds_out,
+                            float* __restrict__ inject, int hc_lr, int hc) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int nb = hc_lr >> 5;
+    const float inv_hc = 1.0f / float(hc);
+    const float* src = in + (size_t) t * (hc_lr + hc);
+    float* dst = lo + (size_t) t * hc_lr;
+    int8_t* qb = q_out + (size_t) t * hc_lr;
+    float* db = d_out + (size_t) t * nb;
+    float* dsb = ds_out + (size_t) t * nb;
+
+    if (tid < hc && inject != nullptr) {
+        inject[(size_t) t * hc + tid] = src[hc_lr + tid];
+    }
+    for (int k0 = 0; k0 < hc_lr; k0 += 256) {
+        const int k = k0 + tid;
+        const bool in_b = k < hc_lr;
+        float y = 0.0f;
+        if (in_b) {
+            const float v = src[k] * inv_hc;
+            y = v * q4_sigmoid(v);
+            dst[k] = y;
+        }
+        float amax = warp_max(fabsf(y));
+        const float d_inv = 127.0f / amax;
+        const int ci = amax == 0.0f ? 0 : (int) roundf(y * d_inv);
+        int sum = ci;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        if (!in_b) continue;
+        qb[k] = (int8_t) ci;
+        if (lane == 0) {
+            const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+            db[k >> 5] = scale;
+            dsb[k >> 5] = scale * (float) sum;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256)
 q4_gr_write_kernel(float* r, const float* block_out,
                    const float* inject, int n_embd, int hc) {
@@ -344,6 +536,21 @@ q4_gr_write_kernel(float* r, const float* block_out,
     const float gw = 2.0f * q4_sigmoid(inject[(size_t) t * hc + c] / float(hc));
     float* r_row = r + ((size_t) t * hc + c) * n_embd;
     const float* bo = block_out + (size_t) t * n_embd;
+    if ((n_embd & 3) == 0) {
+        const int n4 = n_embd >> 2;
+        float4* r4 = reinterpret_cast<float4*>(r_row);
+        const float4* bo4 = reinterpret_cast<const float4*>(bo);
+        for (int i = threadIdx.x; i < n4; i += 256) {
+            float4 v = r4[i];
+            const float4 b4 = bo4[i];
+            v.x = fmaf(b4.x, gw, v.x);
+            v.y = fmaf(b4.y, gw, v.y);
+            v.z = fmaf(b4.z, gw, v.z);
+            v.w = fmaf(b4.w, gw, v.w);
+            r4[i] = v;
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < n_embd; i += 256) {
         r_row[i] = fmaf(bo[i], gw, r_row[i]);
     }
@@ -388,6 +595,43 @@ q4_gr_gate_mean_kernel(const float* __restrict__ xn, const float* __restrict__ g
     const size_t base = (size_t) t * H * n_embd;
     float* out = mixed + (size_t) t * n_embd;
     QB* q_out = QUANT ? (mixed_xq + (size_t) t * (n_embd >> 5)) : nullptr;
+
+    if constexpr (!QUANT) {
+        if ((n_embd & 3) == 0) {
+            const int n4 = n_embd >> 2;
+            const size_t base4 = base >> 2;
+            const float4* xn4 = reinterpret_cast<const float4*>(xn);
+            const float4* gate4 = reinterpret_cast<const float4*>(gate);
+            float4* out4 = reinterpret_cast<float4*>(out);
+            for (int d = tid; d < n4; d += 256) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if constexpr (HC_FIXED > 0) {
+#pragma unroll
+                    for (int c = 0; c < HC_FIXED; ++c) {
+                        const size_t idx = base4 + (size_t) c * n4 + d;
+                        const float4 xv = __ldg(xn4 + idx);
+                        const float4 gv = __ldg(gate4 + idx);
+                        acc.x = fmaf(xv.x, q4_sigmoid(gv.x), acc.x);
+                        acc.y = fmaf(xv.y, q4_sigmoid(gv.y), acc.y);
+                        acc.z = fmaf(xv.z, q4_sigmoid(gv.z), acc.z);
+                        acc.w = fmaf(xv.w, q4_sigmoid(gv.w), acc.w);
+                    }
+                } else {
+                    for (int c = 0; c < H; ++c) {
+                        const size_t idx = base4 + (size_t) c * n4 + d;
+                        const float4 xv = __ldg(xn4 + idx);
+                        const float4 gv = __ldg(gate4 + idx);
+                        acc.x = fmaf(xv.x, q4_sigmoid(gv.x), acc.x);
+                        acc.y = fmaf(xv.y, q4_sigmoid(gv.y), acc.y);
+                        acc.z = fmaf(xv.z, q4_sigmoid(gv.z), acc.z);
+                        acc.w = fmaf(xv.w, q4_sigmoid(gv.w), acc.w);
+                    }
+                }
+                out4[d] = make_float4(acc.x * inv_hc, acc.y * inv_hc, acc.z * inv_hc, acc.w * inv_hc);
+            }
+            return;
+        }
+    }
 
     for (int d = tid; d < n_embd; d += 256) {
         float acc = 0.0f;
@@ -1782,8 +2026,9 @@ q4_gr_down_q8_kernel(const Q80B* __restrict__ w, const QB* xn_xq,
         const int b = p >> 2;
         const int iqs = (p & 3) << 1;
         const Q80B* wb = wrow + b;
-        const int v0 = load_int_b2(wb->qs, iqs);
-        const int v1 = load_int_b2(wb->qs, iqs + 1);
+        const int2 vv = load_int2_b2(wb->qs, iqs);
+        const int v0 = vv.x;
+        const int v1 = vv.y;
         const float dw = __half2float(wb->d);
 #pragma unroll
         for (int t = 0; t < MAX_T; ++t) {
@@ -2169,8 +2414,9 @@ q4_gr_up_q8_kernel(const Q80B* __restrict__ w_up, const QB* lo_xq,
             const int b = p >> 2;
             const int iqs = (p & 3) << 1;
             const Q80B* wb = wrow + b;
-            const int v0 = load_int_b2(wb->qs, iqs);
-            const int v1 = load_int_b2(wb->qs, iqs + 1);
+            const int2 vv = load_int2_b2(wb->qs, iqs);
+            const int v0 = vv.x;
+            const int v1 = vv.y;
             const float dw = __half2float(wb->d);
             const int base = (b << 3) + iqs;
 #pragma unroll
@@ -2421,8 +2667,9 @@ q4_gr_up_q8_fast_kernel(const Q80B* __restrict__ w_up, const QB* lo_xq_,
                 const int b = p >> 2;
                 const int iqs = (p & 3) << 1;
                 const Q80B* wb = wrow + b;
-                const int v0 = load_int_b2(wb->qs, iqs);
-                const int v1 = load_int_b2(wb->qs, iqs + 1);
+                const int2 vv = load_int2_b2(wb->qs, iqs);
+                const int v0 = vv.x;
+                const int v1 = vv.y;
                 const float dw = __half2float(wb->d);
                 const int base = (b << 3) + iqs;
 #pragma unroll
@@ -2920,6 +3167,19 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     launched("q4_gr_norm_quant");
 }
 
+void q4_gr_norm_i8m(const float* r, const float* w_norm, float* xn, void* mqx,
+                    int n_embd, int hc, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    const size_t K = (size_t) hc * (size_t) n_embd;
+    uint32_t* q = static_cast<uint32_t*>(mqx);
+    float* d = reinterpret_cast<float*>(static_cast<char*>(mqx) + (size_t) rows * K);
+    float* ds = d + (size_t) rows * (K >> 5);
+    launch_pdl(q4_gr_norm_i8m_kernel<false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+               const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, q, d, ds,
+               n_embd, hc, eps);
+    launched("q4_gr_norm_i8m");
+}
+
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream) {
     if (rows <= 0) return;
@@ -2943,6 +3203,19 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     launched("q4_gr_write_norm_quant");
 }
 
+void q4_gr_write_norm_i8m(float* r, const float* block_out, const float* prev_inject,
+                          const float* w_norm, float* xn, void* mqx,
+                          int n_embd, int hc, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    const size_t K = (size_t) hc * (size_t) n_embd;
+    uint32_t* q = static_cast<uint32_t*>(mqx);
+    float* d = reinterpret_cast<float*>(static_cast<char*>(mqx) + (size_t) rows * K);
+    float* ds = d + (size_t) rows * (K >> 5);
+    launch_pdl(q4_gr_norm_i8m_kernel<true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+               r, block_out, prev_inject, w_norm, xn, q, d, ds, n_embd, hc, eps);
+    launched("q4_gr_write_norm_i8m");
+}
+
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
                             int hc_lr, int hc, int rows, void* stream) {
     if (rows <= 0) return;
@@ -2953,6 +3226,16 @@ void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* 
     else
         q4_gr_silu_kernel<true, false><<<rows, 256, 0, cs(stream)>>>(lo_inj, lo, nullptr, inject, hc_lr, hc);
     launched("q4_gr_split_silu_quant");
+}
+
+void q4_gr_split_silu_i8m(const float* lo_inj, float* lo, void* mqx, float* inject,
+                          int hc_lr, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    int8_t* q = static_cast<int8_t*>(mqx);
+    float* d = reinterpret_cast<float*>(static_cast<char*>(mqx) + (size_t) rows * (size_t) hc_lr);
+    float* ds = d + (size_t) rows * (size_t) (hc_lr >> 5);
+    q4_gr_split_silu_i8m_kernel<<<rows, 256, 0, cs(stream)>>>(lo_inj, lo, q, d, ds, inject, hc_lr, hc);
+    launched("q4_gr_split_silu_i8m");
 }
 
 void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream) {

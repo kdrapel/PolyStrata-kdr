@@ -124,3 +124,22 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | 64k | 65,536 | 1210.9 | +146.5% | 66.89 | +71.0% | 77.2% | 0.0 | 49/75 | `e80eda2376fdc8af` |
 | 96k | 98,304 | 1212.7 | 81.06 | 68.57 | 128 | 77.4% | 0.0 | 64/91 | `4ba6fa39c308da9f` |
 
+## Phase I - Round 7
+
+- **Date:** 2026-12-11T18:04:19+01:00
+- **Git commit:** `ff866ddf3c8825f3ad12973b6d526f5de1111c63` (dirty) (`feature/gfx1200-optims`) — [Engine] gfx1200 Round 6: STRATA_POLY_FOLLOW_EVERY=64, full 4k-96k sweep (67-95 tg, 1210+ pp) and plot
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=64, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1`
+- **Notes:** Fused bit-exact q4_gr_norm_i8m + q4_gr_split_silu_i8m (eliminates 55+ GB gr_xn_ DRAM reads and 2688 Mmq::quantize launches at 16k), float4 vectorized GR norm/write/gate_mean, skip redundant prefill Q8_1 quant, HIP 64-bit load_int2_b2
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1124.0 | +242.2% | 75.37 | +120.3% | 85.1% | 0.1 | 61/83 | `c65a17133b894cac` |
+| 8k | 8,192 | 1238.4 | +237.4% | 126.61 | +225.2% | 82.9% | 0.0 | 97/105 | `fbccbb5e088b2622` |
+| 16k | 16,384 | 1288.6 | +221.3% | 75.11 | +121.7% | 83.2% | 0.0 | 64/97 | `2b8efef0a2e2d5c1` |
+

@@ -18,6 +18,10 @@ namespace strata::poly {
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream);
 
+/// Fused per-stream RMSNorm + bit-exact i8_mma activation quantization (mqx) for MMQ int8 prefill.
+void q4_gr_norm_i8m(const float* r, const float* w_norm, float* xn, void* mqx,
+                    int n_embd, int hc, int rows, float eps, void* stream);
+
 /// Residual scatter write in place on r [rows, hc * n_embd]:
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
 void q4_gr_write(float* r, const float* block_out, const float* inject,
@@ -29,12 +33,21 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
                             const float* w_norm, float* xn, void* xq,
                             int n_embd, int hc, int rows, float eps, void* stream);
 
+/// Fused residual write + per-stream RMSNorm + bit-exact i8_mma activation quantization (mqx) for MMQ int8 prefill.
+void q4_gr_write_norm_i8m(float* r, const float* block_out, const float* prev_inject,
+                          const float* w_norm, float* xn, void* mqx,
+                          int n_embd, int hc, int rows, float eps, void* stream);
+
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
 ///   inject[t, c] = in[t, hc_lr + c],      c in [0, hc)
 /// When lo_xq != nullptr (requires hc_lr % 32 == 0), also quantizes lo to Q8_1 blocks in the same launch.
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
                             int hc_lr, int hc, int rows, void* stream);
+
+/// Fused split + SiLU(/hc) + bit-exact i8_mma activation quantization (mqx) for MMQ int8 prefill.
+void q4_gr_split_silu_i8m(const float* lo_inj, float* lo, void* mqx, float* inject,
+                          int hc_lr, int hc, int rows, void* stream);
 
 /// In-place silu(lo / hc) over [rows, hc_lr], with optional fused Q8_1 quantization into lo_xq.
 void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void* stream);
