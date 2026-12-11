@@ -34,7 +34,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(__APPLE__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #elif defined(__linux__)
@@ -51,7 +59,14 @@ constexpr size_t kScoreFloats = size_t(16) << 20;
 constexpr size_t kQ8WorkRows = 2048;
 
 void drop_ple_mmap_pages(const uint8_t* p, size_t n) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    constexpr size_t pg = 4096;
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) {
+        (void) VirtualUnlock((LPVOID) a, (SIZE_T) (b - a));
+    }
+#elif defined(__APPLE__)
     const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
     const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
     const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
@@ -2001,6 +2016,65 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         std::string err;
         if (!ple_reader_->collect(tk, err))
             throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
+    }
+    if (!ple_direct_ && n >= 1 && ple_table_) {
+#if defined(_WIN32)
+        static const bool ple_prefetch = [] {
+            const char* v = std::getenv("STRATA_QWEN4_PLE_PREFETCH");
+            return v && v[0] == '1';
+        }();
+        if (ple_prefetch) {
+            const size_t total_refs = (size_t) n * (size_t) ple_n_heads_;
+            if (total_refs <= 256) {
+                uintptr_t pages[256];
+                for (size_t i = 0; i < total_refs; ++i) {
+                    pages[i] = (uintptr_t) (ple_table_ + (size_t) ple_idx_[i] * ple_row_bytes_) & ~(uintptr_t) 4095u;
+                }
+                std::sort(pages, pages + total_refs);
+                const size_t uniq = (size_t) (std::unique(pages, pages + total_refs) - pages);
+                WIN32_MEMORY_RANGE_ENTRY ranges[256];
+                size_t nr = 0;
+                for (size_t i = 0; i < uniq;) {
+                    const uintptr_t start = pages[i];
+                    uintptr_t end = start + 4096u;
+                    ++i;
+                    while (i < uniq && pages[i] == end && (end - start) < (256u << 10)) {
+                        end += 4096u;
+                        ++i;
+                    }
+                    ranges[nr].VirtualAddress = (PVOID) start;
+                    ranges[nr].NumberOfBytes = (SIZE_T) (end - start);
+                    ++nr;
+                }
+                if (nr > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) nr, ranges, 0);
+            } else {
+                std::vector<uintptr_t> pages(total_refs);
+                for (size_t i = 0; i < total_refs; ++i) {
+                    pages[i] = (uintptr_t) (ple_table_ + (size_t) ple_idx_[i] * ple_row_bytes_) & ~(uintptr_t) 4095u;
+                }
+                std::sort(pages.begin(), pages.end());
+                pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+                std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+                ranges.reserve(pages.size());
+                for (size_t i = 0; i < pages.size();) {
+                    const uintptr_t start = pages[i];
+                    uintptr_t end = start + 4096u;
+                    ++i;
+                    while (i < pages.size() && pages[i] == end && (end - start) < (256u << 10)) {
+                        end += 4096u;
+                        ++i;
+                    }
+                    WIN32_MEMORY_RANGE_ENTRY e;
+                    e.VirtualAddress = (PVOID) start;
+                    e.NumberOfBytes = (SIZE_T) (end - start);
+                    ranges.push_back(e);
+                }
+                if (!ranges.empty()) {
+                    (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
+                }
+            }
+        }
+#endif
     }
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
@@ -4376,6 +4450,16 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_read_done(int64_t pos0, int n) {
+    if (!ple_direct_ && ple_table_ && ple_table_rows_ > 0 && ple_row_bytes_ > 0) {
+        static const bool ple_trim = [] {
+            const char* v = std::getenv("STRATA_QWEN4_PLE_TRIM");
+            return v && v[0] == '1';
+        }();
+        if (ple_trim) {
+            const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+            drop_ple_mmap_pages(ple_table_, total);
+        }
+    }
     if (!df2_ || n <= 0) return;
     df2_early_n_ = 0;
     if (df2_pending_n_ > 0) flush_df2_pending();

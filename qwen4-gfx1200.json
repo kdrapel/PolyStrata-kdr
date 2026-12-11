@@ -11,7 +11,10 @@
   "env": {
     "STRATA_QWEN4_BELL": "1",
     "STRATA_POLY_BELL_MULTI": "1",
-    "STRATA_POLY_FULL_GRAPH": "1"
+    "STRATA_POLY_FULL_GRAPH": "1",
+    "STRATA_QWEN4_PLE_PREFETCH": "1",
+    "STRATA_QWEN4_PLE_TRIM": "1",
+    "STRATA_POLY_MOE_FUSED": "1"
   },
   "args": [
     "--model", "D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
@@ -19,7 +22,6 @@
     "--kv", "q8_0",
     "--threads", "8",
     "--vram-reserve-mib", "1024",
-    "--ple-direct",
     "--vram-pool",
     "--draft-vocab", "65536",
     "--lookup", "3"
