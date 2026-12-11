@@ -328,3 +328,26 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | 32k | 32,768 | 1449.7 | +230.2% | 91.80 | +191.5% | 94.4% | 0.0 | 68/95 | `edc41ff783d3d794` |
 | 64k | 65,536 | 1352.9 | +175.4% | 158.42 | +305.0% | 90.4% | 0.0 | 108/110 | `5ed5f02aa7ee259b` |
 | 96k | 98,304 | 1360.1 | 72.28 | 77.52 | 128 | 89.2% | 0.0 | 63/93 | `a0f8164516136256` |
+
+## Phase II - Round 1
+
+- **Date:** 2026-12-11T23:23:22+01:00
+- **Git commit:** `032e50c9d7a70f9eefc6d150f6e911d5561c1e57` (`feature/gfx1200-optims`) — [Engine] Phase II - Round 1 baseline: multi-row qsa_score, sparse qsa_topk, single-launch HIP gr_up + tail-aligned bench
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=128`
+- **Notes:** Phase II baseline on clean tag phase2-round1 (032e50c9d) with tail-aligned prompts (identical final 4k block across 4k-96k) and ms/step tracking
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1251.1 | +280.9% | 85.71 | +150.5% | 95.6% | 0.0 | 57/90 | `9a81a52a9998ded0` |
+| 8k | 8,192 | 1421.9 | +287.4% | 103.46 | +165.8% | 95.2% | 0.0 | 74/104 | `c2a9b2490758a7e0` |
+| 16k | 16,384 | 1470.2 | +266.5% | 81.33 | +140.1% | 94.9% | 0.0 | 52/73 | `0c5ea34a5fa00664` |
+| 32k | 32,768 | 1505.2 | +242.8% | 80.43 | +155.4% | 93.6% | 0.0 | 56/84 | `14d0ffcde8656ce0` |
+| 64k | 65,536 | 1404.6 | +185.9% | 78.69 | +101.2% | 90.1% | 0.0 | 57/77 | `5bffb979afab9047` |
+| 96k | 98,304 | 1361.7 | 72.19 | 76.58 | 128 | 88.2% | 0.0 | 64/92 | `b9cfc53560383bab` |
+
