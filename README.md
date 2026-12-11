@@ -23,12 +23,27 @@ Measured on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)** with **Qwen4-35B-A3B-GSQ
 | **64k** | 491.3 / 39.1 t/s | **1,313.4 / 143.0 t/s** | 90.4% | **2.67× pp / 3.66× tg** | 571.2 / 15.7 t/s |
 | **96k** | OOM | **1,286.6 / 70.7 t/s** | 90.3% | **Unlocked** | 367.4 / 39.5 t/s *(85k)* |
 
-### Key Optimizations Implemented (Rounds 1–11)
+### Phase II — Tail-Aligned Evaluation (Draft-Luck Removed)
+
+In Phase I, each context length sliced the corpus from the **start** (`prompt_{n}.txt`), so different lengths ended on different files and produced large speculative draft-acceptance swings (e.g. `98%` at `64k` vs `68%` at `96k`). **Phase II** removes this cross-length draft-luck bias by using **tail-aligned prompts** (`--prompt-mode tail`, slicing the **last** `N` tokens of the 96k corpus so every length `4k–96k` ends on the exact same 4k block + question) and tracking `ms/step` alongside `tok/s`.
+
+<p align="center"><img src="benchmarks/bench_phase2_evolution.png" width="900" alt="PolyStrata Phase II Decode and Prefill Evolution on RX 9060 XT 16GB (gfx1200) — Tail-Aligned Prompts"></p>
+
+| Context | Phase II - R1 (`pp` / `tg`) | `ms / step` | VRAM Hits | Drafts Accepted |
+| --- | :---: | :---: | :---: | :---: |
+| **4k** | 1,251.1 / **85.7 t/s** | 20.9 ms | 95.6% | 57 / 90 *(63%)* |
+| **8k** | 1,421.9 / **103.5 t/s** | 22.7 ms | 95.2% | 74 / 104 *(71%)* |
+| **16k** | 1,470.2 / **81.3 t/s** | 20.5 ms | 94.9% | 52 / 73 *(71%)* |
+| **32k** | **1,505.2** / **80.4 t/s** | 21.9 ms | 93.6% | 56 / 84 *(67%)* |
+| **64k** | 1,404.6 / **78.7 t/s** | 22.7 ms | 90.1% | 57 / 77 *(74%)* |
+| **96k** | 1,361.7 / **76.6 t/s** | 25.9 ms | 88.2% | 64 / 92 *(70%)* |
+
+### Key Optimizations Implemented (Phase I R1–R11 & Phase II R1)
 
 - **RDNA 4 WMMA Fused GDN Prompt Recurrence (`phase1-round8`):** Native wave32 `v_wmma_f32_16x16x16_f16_w32_gfx12` chunk-16 GDN recurrence in [engine/src/poly/qwen4_gdn_prompt_hip.cu](engine/src/poly/qwen4_gdn_prompt_hip.cu) (`-33.8%` GDN prefill, 0 extra VRAM).
 - **RDNA 4 WMMA Flash Attention (`phase1-round10`):** Zero-transpose `fattn_q8` / `fattn_f16` (`D = 256`, `G = 8 / 16`) in [engine/src/poly/fattn.cu](engine/src/poly/fattn.cu) using 16 KiB reused LDS and 0 bytes DRAM scratch (`dense_attn` **15.7× faster**, `477 ms → 30 ms`).
-- **QSA Sparse Attention & Top-K (`phase1-round9`, `phase1-round11`):** Native `__builtin_amdgcn_fdot2` (`v_dot2_f32_f16`) + 4×-unrolled V-loop in `q4_qsa_attend_batch_kernel` (`-18.1%`), plus 512-thread per-warp-histogram `q4_qsa_topk_coal_kernel` (`-19.7%` at 96k decode, bit-exact) in [engine/src/poly/qwen4.cu](engine/src/poly/qwen4.cu).
-- **Fused GR `i8m` Quantization & Vectorization (`phase1-round7`):** Fused `q4_gr_norm_i8m`, `q4_gr_write_norm_i8m`, `q4_gr_split_silu_i8m`, `float4` loads/stores, and 64-bit Q8_0 weight loads in [engine/src/poly/qwen4.cu](engine/src/poly/qwen4.cu).
+- **QSA Sparse Attention, Score & Top-K (`phase1-round9`, `phase1-round11`, `phase2-round1`):** Native `__builtin_amdgcn_fdot2` (`v_dot2_f32_f16`) + 4×-unrolled V-loop in `q4_qsa_attend_batch_kernel` (`-18.1%`), 512-thread per-warp-histogram + sparse-pass `q4_qsa_topk_coal_kernel` (`-19.7%` at 96k decode, bit-exact), and multi-row `q4_qsa_score_decode_kernel` (`-13.3%` at 96k decode, 0-ULP exact) in [engine/src/poly/qwen4.cu](engine/src/poly/qwen4.cu).
+- **Fused GR `i8m` Quantization, Vectorization & Single-Launch `gr_up` (`phase1-round7`, `phase2-round1`):** Fused `q4_gr_norm_i8m`, `q4_gr_write_norm_i8m`, `q4_gr_split_silu_i8m`, `float4` loads/stores, 64-bit Q8_0 weight loads, and single-launch HIP `q4_gr_up_*_fast_kernel` (zero global `__threadfence()` / `q8_cnt` atomics) in [engine/src/poly/qwen4.cu](engine/src/poly/qwen4.cu).
 - **Opt-in HIP Wave32 0-ULP Bit-Plane LM Head (`phase1-round10`):** Ported [engine/src/poly/qwen4_lm_head_sm120.cu](engine/src/poly/qwen4_lm_head_sm120.cu) + [engine/src/poly/qwen4_lm_head_sm120_test.cu](engine/src/poly/qwen4_lm_head_sm120_test.cu) to HIP (`STRATA_POLY_LM_HEAD_SM120=1`, **1.43×–3.19×** faster on Q6_K `[248320 × 2048]`, all 8/8 0-ULP parity suites passing; kept OFF by default on 16 GB cards to preserve MoE VRAM slots).
 - **VRAM Pool & Runtime Profile (`phase1-round11`):** [qwen4-gfx1200.json](qwen4-gfx1200.json) enables `--vram-pool`, `--vram-reserve-mib 256`, `--ram-experts-mib -1`, `STRATA_WDDM_MARGIN_MIB=128`, `STRATA_POLY_MOE_FUSED=1`, `STRATA_POLY_FULL_GRAPH=1`, `STRATA_QWEN4_PLE_PREFETCH=1`, `STRATA_QWEN4_PLE_TRIM=1`, and `STRATA_POLY_FOLLOW_EVERY=32`, fitting **~9,860 / 10,496** routed experts in VRAM (`90–96%` runtime hits) and eliminating disk faults on cold experts.
 
