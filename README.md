@@ -1,4 +1,51 @@
-<h1 align="center">PolyStrata</h1>
+<h1 align="center">PolyStrata — AMD RDNA 4 (<code>gfx1200</code>) Optimization Fork</h1>
+
+<p align="center"><b>Branch <code>feature/gfx1200-optims</code></b> · Lossless HIP / ROCm optimizations for <code>strata-poly</code> on <b>AMD Radeon RX 9060 XT 16 GB (<code>gfx1200</code>)</b> running <b>Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS</b> up to 128k context</p>
+
+<p align="center"><img src="benchmarks/bench_phase1_evolution.png" width="900" alt="PolyStrata Phase I Rounds 1-11 Decode and Prefill Evolution on RX 9060 XT 16GB (gfx1200)"></p>
+
+## What this branch does
+
+This branch optimizes `strata-poly` for **AMD RDNA 4 (`gfx1200`, 32 CUs, 320 GB/s GDDR6, 32 MB L3 Infinity Cache, wave32)** on Windows against a local ROCm / HIP stack, with two strict rules:
+1. **Strictly lossless / non-quality-degrading:** every kernel change is verified for greedy token parity (0-ULP where applicable).
+2. **Zero-byte diff on upstream Strata core:** all engine changes live under `engine/src/poly/` and `engine/cmake/strata_poly.cmake` so upstream merges stay clean.
+
+### Measured Progress (`Phase I - Round 1` → `Round 11`)
+
+Measured on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)** with **Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS** (`--kv q8_0 --max-context 131072 --vram-pool`, greedy, 128 generated tokens). Full per-round logs and parameters are tracked in [benchmarks/BENCHMARK_LOG.md](benchmarks/BENCHMARK_LOG.md) and [benchmarks/results.json](benchmarks/results.json).
+
+| Context | R1 Baseline (`pp` / `tg`) | **R11 Current (`pp` / `tg`)** | VRAM Expert Hits | Gain vs R1 | `llama.cpp` R3 *(ref)* |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **4k** | 328.5 / 34.2 t/s | **1,342.3 / 89.3 t/s** | 96.1% | **4.09× pp / 2.61× tg** | ~1,202 / 46.7–55.8 t/s |
+| **8k** | 367.0 / 38.9 t/s | **1,362.1 / 98.5 t/s** | 94.9% | **3.71× pp / 2.53× tg** | 1,308.7 / 57.1 t/s |
+| **16k** | 401.1 / 33.9 t/s | **1,381.8 / 91.0 t/s** | 95.3% | **3.45× pp / 2.69× tg** | 1,365.4 / 60.4 t/s |
+| **32k** | 439.1 / 31.5 t/s | **1,400.4 / 93.5 t/s** | 95.8% | **3.19× pp / 2.97× tg** | 1,367.4 / 47.7 t/s |
+| **64k** | 491.3 / 39.1 t/s | **1,313.4 / 143.0 t/s** | 90.4% | **2.67× pp / 3.66× tg** | 571.2 / 15.7 t/s |
+| **96k** | OOM | **1,286.6 / 70.7 t/s** | 90.3% | **Unlocked** | 367.4 / 39.5 t/s *(85k)* |
+
+### Key Optimizations Implemented (Rounds 1–11)
+
+- **RDNA 4 WMMA Fused GDN Prompt Recurrence (`phase1-round8`):** Native wave32 `v_wmma_f32_16x16x16_f16_w32_gfx12` chunk-16 GDN recurrence in [engine/src/poly/qwen4_gdn_prompt_hip.cu](engine/src/poly/qwen4_gdn_prompt_hip.cu) (`-33.8%` GDN prefill, 0 extra VRAM).
+- **RDNA 4 WMMA Flash Attention (`phase1-round10`):** Zero-transpose `fattn_q8` / `fattn_f16` (`D = 256`, `G = 8 / 16`) in [engine/src/poly/fattn.cu](engine/src/poly/fattn.cu) using 16 KiB reused LDS and 0 bytes DRAM scratch (`dense_attn` **15.7× faster**, `477 ms → 30 ms`).
+- **QSA Sparse Attention & Top-K (`phase1-round9`, `phase1-round11`):** Native `__builtin_amdgcn_fdot2` (`v_dot2_f32_f16`) + 4×-unrolled V-loop in `q4_qsa_attend_batch_kernel` (`-18.1%`), plus 512-thread per-warp-histogram `q4_qsa_topk_coal_kernel` (`-19.7%` at 96k decode, bit-exact) in [engine/src/poly/qwen4.cu](engine/src/poly/qwen4.cu).
+- **Fused GR `i8m` Quantization & Vectorization (`phase1-round7`):** Fused `q4_gr_norm_i8m`, `q4_gr_write_norm_i8m`, `q4_gr_split_silu_i8m`, `float4` loads/stores, and 64-bit Q8_0 weight loads in [engine/src/poly/qwen4.cu](engine/src/poly/qwen4.cu).
+- **Opt-in HIP Wave32 0-ULP Bit-Plane LM Head (`phase1-round10`):** Ported [engine/src/poly/qwen4_lm_head_sm120.cu](engine/src/poly/qwen4_lm_head_sm120.cu) + [engine/src/poly/qwen4_lm_head_sm120_test.cu](engine/src/poly/qwen4_lm_head_sm120_test.cu) to HIP (`STRATA_POLY_LM_HEAD_SM120=1`, **1.43×–3.19×** faster on Q6_K `[248320 × 2048]`, all 8/8 0-ULP parity suites passing; kept OFF by default on 16 GB cards to preserve MoE VRAM slots).
+- **VRAM Pool & Runtime Profile (`phase1-round11`):** [qwen4-gfx1200.json](qwen4-gfx1200.json) enables `--vram-pool`, `--vram-reserve-mib 256`, `--ram-experts-mib -1`, `STRATA_WDDM_MARGIN_MIB=128`, `STRATA_POLY_MOE_FUSED=1`, `STRATA_POLY_FULL_GRAPH=1`, `STRATA_QWEN4_PLE_PREFETCH=1`, `STRATA_QWEN4_PLE_TRIM=1`, and `STRATA_POLY_FOLLOW_EVERY=32`, fitting **~9,860 / 10,496** routed experts in VRAM (`90–96%` runtime hits) and eliminating disk faults on cold experts.
+
+### Build & Benchmark on Windows ROCm
+
+```powershell
+# Build strata-poly.exe for gfx1200 against your local ROCm stack
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build-rocm.ps1 -Targets strata-poly
+
+# Run a 4k-96k benchmark sweep and update the evolution chart
+python benchmarks/run_bench.py --phase "Phase I - Custom" --lengths 4096 8192 16384 32768 65536 98304
+python benchmarks/plot_bench.py
+```
+
+---
+
+<h2 align="center">Upstream PolyStrata README</h2>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
