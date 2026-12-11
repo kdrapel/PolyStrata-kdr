@@ -10,7 +10,7 @@
 
 #include <cstdlib>
 
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
 
 namespace strata::poly {
 struct Q4BitplaneHead {};
@@ -76,17 +76,24 @@ struct Q81Block {
 };
 static_assert(sizeof(Q81Block) == 36);
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(GGML_USE_HIP)
+#define STRATA_Q4_BP_HIP 1
+#define STRATA_Q4_BP_SM80 0
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define STRATA_Q4_BP_HIP 0
 #define STRATA_Q4_BP_SM80 1
 #else
+#define STRATA_Q4_BP_HIP 0
 #define STRATA_Q4_BP_SM80 0
 #endif
 
+#if STRATA_Q4_BP_SM80
 // Mathematically bit-exact IEEE-754 int32 -> float for all x in [-2^22, +2^22], bypassing GeForce Blackwell's
 // quarter-rate I2F.F32.S32 pipe (worst-case m16n8k32 sum is 8 * 127 * 32 = 32,512 << 2^22).
 __device__ __forceinline__ float i32_to_f32_fast_0x4B400000(int32_t x) {
     return __int_as_float(x + 0x4B400000) - 12582912.0f;
 }
+#endif
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
     const int32_t i = __float_as_int(f);
@@ -466,6 +473,10 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
     }
 
     __shared__ double s_grp[kRhoGroups];
+#if STRATA_Q4_BP_HIP
+    __shared__ double s_blk_sq[256];
+    for (int i = tid; i < 256; i += blockDim.x) s_blk_sq[i] = 0.0;
+#endif
     if (tid < kRhoGroups) s_grp[tid] = 0.0;
     __syncthreads();
 
@@ -480,10 +491,25 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
             q_sq += v * v;
         }
         x_sum[(size_t) t * nb32 + b] = (float) s * dx;
+        const double bsq = (double) dx * (double) dx * (double) q_sq;
+#if STRATA_Q4_BP_HIP
+        if (b < 256) s_blk_sq[b] = bsq;
+#else
         const int grp = b / bpg;
-        atomicAdd(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
+        atomicAdd(&s_grp[grp], bsq);
+#endif
     }
     __syncthreads();
+#if STRATA_Q4_BP_HIP
+    if (tid < kRhoGroups) {
+        double gsum = 0.0;
+        const int b0 = tid * bpg;
+        const int b1 = b0 + bpg;
+        for (int b = b0; b < b1 && b < 256; ++b) gsum += s_blk_sq[b];
+        s_grp[tid] = gsum;
+    }
+    __syncthreads();
+#endif
     if (tid == 0) {
         double tot = 0.0;
 #pragma unroll
@@ -505,7 +531,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const float* __restrict__ x_sum, int n_in, int n_out, int T,
     int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi,
     unsigned long long* __restrict__ d_seed_best) {
-#if STRATA_Q4_BP_SM80
+#if STRATA_Q4_BP_SM80 || STRATA_Q4_BP_HIP
     constexpr bool IS_Q6K = (MODE == 1);
     constexpr bool HAS_OFF = (MODE == 2);
     constexpr int WARPS = 4;
@@ -542,6 +568,14 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     for (int nt = 0; nt < MAX_NTILES; ++nt) {
         acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
+#if STRATA_Q4_BP_HIP
+    float acc0_h[MAX_T], acc1_h[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        acc0_h[t] = 0.0f;
+        acc1_h[t] = 0.0f;
+    }
+#endif
 
     const uint2* hi2_base = tile_valid ? (hi_tiled + (size_t) tile * nb32 * 32u + lane) : nullptr;
     const uint16_t* dt_base = tile_valid ? (d_tiled + (size_t) tile * nb32 * 16u) : nullptr;
@@ -592,6 +626,32 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
                     off1 = __half2float(__ushort_as_half(__ldg(mb + 8 + g)));
                 }
 
+#if STRATA_Q4_BP_HIP
+                for (int t = 0; t < T; ++t) {
+                    const uint32_t bx0 = *reinterpret_cast<const uint32_t*>(s_xq + (t * 8 + b) * 32 + tig * 4);
+                    const uint32_t bx1 = *reinterpret_cast<const uint32_t*>(s_xq + (t * 8 + b) * 32 + 16 + tig * 4);
+                    int dp0 = STRATA_DP4A((int) a0, (int) bx0, 0);
+                    dp0 = STRATA_DP4A((int) a2, (int) bx1, dp0);
+                    int dp1 = STRATA_DP4A((int) a1, (int) bx0, 0);
+                    dp1 = STRATA_DP4A((int) a3, (int) bx1, dp1);
+                    const float sd = s_dx[t * 8 + b];
+                    acc0_h[t] = fmaf(dw0 * sd, (float) dp0, acc0_h[t]);
+                    acc1_h[t] = fmaf(dw1 * sd, (float) dp1, acc1_h[t]);
+                    if constexpr (HAS_OFF) {
+                        if (tig == 0) {
+                            const float xs = s_xsum[t * 8 + b];
+                            acc0_h[t] = fmaf(off0, xs, acc0_h[t]);
+                            acc1_h[t] = fmaf(off1, xs, acc1_h[t]);
+                        }
+                    } else if constexpr (!IS_Q6K) {
+                        if (tig == 0) {
+                            const float xs = s_xsum[t * 8 + b];
+                            acc0_h[t] = fmaf(dw0, xs, acc0_h[t]);
+                            acc1_h[t] = fmaf(dw1, xs, acc1_h[t]);
+                        }
+                    }
+                }
+#else
 #pragma unroll
                 for (int nt = 0; nt < MAX_NTILES; ++nt) {
                     const int tg = nt * 8 + g;
@@ -623,12 +683,31 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
                         acc[nt][3] = fmaf(dw1, fmaf(s_dx[t1 * 8 + b], f3, s_xsum[t1 * 8 + b]), acc[nt][3]);
                     }
                 }
+#endif
             }
         }
         __syncthreads();
     }
 
     if (!tile_valid) return;
+
+#if STRATA_Q4_BP_HIP
+    for (int t = 0; t < T; ++t) {
+        acc0_h[t] += __shfl_xor_sync(0xffffffffu, acc0_h[t], 1);
+        acc0_h[t] += __shfl_xor_sync(0xffffffffu, acc0_h[t], 2);
+        acc1_h[t] += __shfl_xor_sync(0xffffffffu, acc1_h[t], 1);
+        acc1_h[t] += __shfl_xor_sync(0xffffffffu, acc1_h[t], 2);
+    }
+#pragma unroll
+    for (int nt = 0; nt < MAX_NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig;
+        const int t1 = t0 + 1;
+        acc[nt][0] = acc0_h[t0];
+        acc[nt][1] = acc0_h[t1];
+        acc[nt][2] = acc1_h[t0];
+        acc[nt][3] = acc1_h[t1];
+    }
+#endif
 
     // Load 8 fp16 per-group residual norms in a single 16B coalesced transaction per row
     float r0_g[kRhoGroups], r1_g[kRhoGroups];
@@ -982,16 +1061,26 @@ bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s)
 }  // namespace
 
 bool q4_lm_head_sm120_supported() {
-    int dev = 0, major = 0;
+    int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
         (void) cudaGetLastError();
         return false;
     }
+#if STRATA_Q4_BP_HIP
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return p.warpSize == 32;
+#else
+    int major = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
     return major >= 8;
+#endif
 }
 
 bool q4_lm_head_sm120_enabled() {

@@ -9,6 +9,10 @@
 #if !defined(GGML_USE_HIP)
 #include "strata/kernels/pdl.hpp"
 #include <cuda_fp8.h>
+#else
+#include "strata/kernels/gfx_arch.hpp"
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #endif
 
 #if !defined(GGML_USE_HIP) && !defined(STRATA_POLY_OWN)
@@ -1363,7 +1367,366 @@ bool fdec_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, 
 
 #else
 
-bool fattn_fits(int, int, int, int, size_t) { return false; }
+namespace {
+
+constexpr int kHipD = 256;
+constexpr int kHipBQ = 64;
+[[maybe_unused]] constexpr int kHipBK = 32;
+constexpr float kHipLog2E = 1.4426950408889634f;
+
+bool hip_device_is_gfx12_wmma() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> cache[64];
+    int v = cache[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        bool ok = false;
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+            ok = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+        v = ok ? 1 : -1;
+        cache[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0;
+}
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define FATTN_HIP_WMMA 1
+typedef _Float16 hip_wh8 __attribute__((ext_vector_type(8)));
+typedef float hip_wf8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ hip_wf8 hip_wmma16(hip_wh8 a, hip_wh8 b, hip_wf8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ hip_wf8 hip_wf8_zero() {
+    return hip_wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+}
+
+__device__ __forceinline__ hip_wh8 hip_wf8_to_wh8(hip_wf8 v) {
+    hip_wh8 r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = (_Float16) v[i];
+    return r;
+}
+#else
+#define FATTN_HIP_WMMA 0
+#endif
+
+template <bool IS_Q8, int GROUP>
+__global__ void __launch_bounds__(128)
+hip_fattn_d256_kernel(const float* __restrict__ q,
+                      const int8_t* __restrict__ k_codes, const uint16_t* __restrict__ k_scales,
+                      const int8_t* __restrict__ v_codes, const uint16_t* __restrict__ v_scales,
+                      const uint16_t* __restrict__ k_f16, const uint16_t* __restrict__ v_f16,
+                      size_t kcs, size_t vcs,
+                      int64_t pos, int n, float* __restrict__ out,
+                      int n_head, int kv_heads, float scale_log2) {
+#if !FATTN_HIP_WMMA
+    (void) q; (void) k_codes; (void) k_scales; (void) v_codes; (void) v_scales;
+    (void) k_f16; (void) v_f16; (void) kcs; (void) vcs; (void) pos; (void) n;
+    (void) out; (void) n_head; (void) kv_heads; (void) scale_log2;
+    return;
+#else
+    constexpr int kBqTok = kHipBQ / GROUP;
+    const int bx = (int) blockIdx.x;
+    const int kvh = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int c16 = lane & 15;
+    const int kh = lane >> 4;
+
+    const int q_idx = warp * 16 + c16;
+    const int tok_local = q_idx / GROUP;
+    const int h_local = q_idx - tok_local * GROUP;
+    const int tok = bx * kBqTok + tok_local;
+    const int qh = kvh * GROUP + h_local;
+    const int64_t q_pos = pos + tok;
+    const int64_t total_k = pos + n;
+
+    // Max valid key index for any token in this block (causal early exit).
+    const int max_tok_in_blk = min(n - 1, bx * kBqTok + kBqTok - 1);
+    const int64_t max_k = pos + max_tok_in_blk;
+
+    // Load Q[16, 256] per warp into registers as 16 x hip_wh8 (64 VGPRs).
+    hip_wh8 q_reg[16];
+    if (tok < n) {
+        const float* q_ptr = q + ((size_t) tok * (size_t) n_head + (size_t) qh) * kHipD;
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const float4 q0 = *reinterpret_cast<const float4*>(q_ptr + m * 16 + kh * 8);
+            const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + m * 16 + kh * 8 + 4);
+            hip_wh8 qv;
+            qv[0] = (_Float16) q0.x; qv[1] = (_Float16) q0.y;
+            qv[2] = (_Float16) q0.z; qv[3] = (_Float16) q0.w;
+            qv[4] = (_Float16) q1.x; qv[5] = (_Float16) q1.y;
+            qv[6] = (_Float16) q1.z; qv[7] = (_Float16) q1.w;
+            q_reg[m] = qv;
+        }
+    } else {
+        const hip_wh8 z = hip_wh8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int m = 0; m < 16; ++m) q_reg[m] = z;
+    }
+
+    // Output accumulator O[16, 256] in FP32 registers (128 VGPRs).
+    hip_wf8 o_reg[16];
+#pragma unroll
+    for (int m = 0; m < 16; ++m) o_reg[m] = hip_wf8_zero();
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    // 16 KiB shared memory reused for K[32][256] and V^T[256][32].
+    __shared__ union {
+        _Float16 k[kHipBK][kHipD];
+        _Float16 vt[kHipD][kHipBK];
+    } sm;
+
+    const size_t kss = kcs >> 5;
+    const size_t vss = vcs >> 5;
+    const size_t f16_rs = (size_t) kv_heads * kHipD;
+
+    for (int64_t k0 = 0; k0 <= max_k; k0 += kHipBK) {
+        // ---- 1. Load K[32, 256] into sm.k ----
+        if constexpr (IS_Q8) {
+#pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                const int blk_id = iter * 128 + tid;
+                const int kr = blk_id >> 3;
+                const int b8 = blk_id & 7;
+                const int d0 = b8 << 5;
+                const int64_t kg = k0 + kr;
+                uint4* dst4 = reinterpret_cast<uint4*>(&sm.k[kr][d0]);
+                if (kg < total_k) {
+                    const float sc = __half2float(
+                        __ushort_as_half(k_scales[kg * kss + (size_t) kvh * 8 + (size_t) b8]));
+                    const uint4* cp = reinterpret_cast<const uint4*>(
+                        k_codes + kg * kcs + (size_t) kvh * kHipD + (size_t) d0);
+                    const uint4 r0 = cp[0];
+                    const uint4 r1 = cp[1];
+                    const int8_t* b0 = reinterpret_cast<const int8_t*>(&r0);
+                    const int8_t* b1 = reinterpret_cast<const int8_t*>(&r1);
+                    hip_wh8 h0, h1, h2, h3;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        h0[j] = (_Float16) (float(b0[j]) * sc);
+                        h1[j] = (_Float16) (float(b0[j + 8]) * sc);
+                        h2[j] = (_Float16) (float(b1[j]) * sc);
+                        h3[j] = (_Float16) (float(b1[j + 8]) * sc);
+                    }
+                    dst4[0] = *reinterpret_cast<const uint4*>(&h0);
+                    dst4[1] = *reinterpret_cast<const uint4*>(&h1);
+                    dst4[2] = *reinterpret_cast<const uint4*>(&h2);
+                    dst4[3] = *reinterpret_cast<const uint4*>(&h3);
+                } else {
+                    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                    dst4[0] = z4; dst4[1] = z4; dst4[2] = z4; dst4[3] = z4;
+                }
+            }
+        } else {
+            // FP16 K: 32 * 256 halves = 8192 halves = 1024 uint4s -> 8 uint4s per thread.
+#pragma unroll
+            for (int iter = 0; iter < 8; ++iter) {
+                const int idx = iter * 128 + tid;
+                const int kr = idx >> 5;       // 0..31
+                const int c8 = (idx & 31) << 3; // 0, 8, ..., 248
+                const int64_t kg = k0 + kr;
+                uint4* dst4 = reinterpret_cast<uint4*>(&sm.k[kr][c8]);
+                if (kg < total_k) {
+                    dst4[0] = *reinterpret_cast<const uint4*>(
+                        k_f16 + kg * f16_rs + (size_t) kvh * kHipD + (size_t) c8);
+                } else {
+                    dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- 2. S = Q * K^T via WMMA (A = K, B = Q -> C[kh*8+i, c16] = Q[c16] . K[kh*8+i]) ----
+        hip_wf8 s0 = hip_wf8_zero();
+        hip_wf8 s1 = hip_wf8_zero();
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const hip_wh8 k0_v = *reinterpret_cast<const hip_wh8*>(&sm.k[c16][m * 16 + kh * 8]);
+            const hip_wh8 k1_v = *reinterpret_cast<const hip_wh8*>(&sm.k[16 + c16][m * 16 + kh * 8]);
+            s0 = hip_wmma16(k0_v, q_reg[m], s0);
+            s1 = hip_wmma16(k1_v, q_reg[m], s1);
+        }
+
+        // ---- 3. Online softmax in registers (1 shuffle across kh=0,1!) ----
+        const int64_t k_base0 = k0 + kh * 8;
+        const int64_t k_base1 = k0 + 16 + kh * 8;
+        float m_tile = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t kg0 = k_base0 + i;
+            const int64_t kg1 = k_base1 + i;
+            s0[i] = (kg0 <= q_pos && kg0 < total_k) ? (s0[i] * scale_log2) : -INFINITY;
+            s1[i] = (kg1 <= q_pos && kg1 < total_k) ? (s1[i] * scale_log2) : -INFINITY;
+            m_tile = fmaxf(m_tile, fmaxf(s0[i], s1[i]));
+        }
+        m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 16));
+
+        const float m_new = fmaxf(m_i, m_tile);
+        const float alpha = (m_new == -INFINITY) ? 1.0f : ((m_i == -INFINITY) ? 0.0f : exp2f(m_i - m_new));
+
+        hip_wf8 p0, p1;
+        float l_tile = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float e0 = (s0[i] == -INFINITY) ? 0.0f : exp2f(s0[i] - m_new);
+            const float e1 = (s1[i] == -INFINITY) ? 0.0f : exp2f(s1[i] - m_new);
+            p0[i] = e0;
+            p1[i] = e1;
+            l_tile += e0 + e1;
+        }
+        l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 16);
+
+        if (alpha != 1.0f) {
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o_reg[m][i] *= alpha;
+            }
+        }
+        l_i = l_i * alpha + l_tile;
+        m_i = m_new;
+
+        const hip_wh8 p0_h = hip_wf8_to_wh8(p0);
+        const hip_wh8 p1_h = hip_wf8_to_wh8(p1);
+
+        // Wait until all warps finish reading sm.k before loading sm.vt.
+        __syncthreads();
+
+        // ---- 4. Load V[32, 256] transposed into sm.vt[256][32] ----
+        if constexpr (IS_Q8) {
+#pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                const int blk_id = iter * 128 + tid;
+                const int kr = blk_id >> 3;
+                const int b8 = blk_id & 7;
+                const int d0 = b8 << 5;
+                const int64_t kg = k0 + kr;
+                if (kg < total_k) {
+                    const float sc = __half2float(
+                        __ushort_as_half(v_scales[kg * vss + (size_t) kvh * 8 + (size_t) b8]));
+                    const uint4* cp = reinterpret_cast<const uint4*>(
+                        v_codes + kg * vcs + (size_t) kvh * kHipD + (size_t) d0);
+                    const uint4 r0 = cp[0];
+                    const uint4 r1 = cp[1];
+                    const int8_t* b0 = reinterpret_cast<const int8_t*>(&r0);
+                    const int8_t* b1 = reinterpret_cast<const int8_t*>(&r1);
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        sm.vt[d0 + j][kr] = (_Float16) (float(b0[j]) * sc);
+                        sm.vt[d0 + 16 + j][kr] = (_Float16) (float(b1[j]) * sc);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) sm.vt[d0 + j][kr] = (_Float16) 0.0f;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int iter = 0; iter < 8; ++iter) {
+                const int idx = iter * 128 + tid;
+                const int kr = idx >> 5;
+                const int c8 = (idx & 31) << 3;
+                const int64_t kg = k0 + kr;
+                if (kg < total_k) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(
+                        v_f16 + kg * f16_rs + (size_t) kvh * kHipD + (size_t) c8);
+                    const _Float16* hv = reinterpret_cast<const _Float16*>(&raw);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) sm.vt[c8 + j][kr] = hv[j];
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) sm.vt[c8 + j][kr] = (_Float16) 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- 5. O += P * V via WMMA (A = V^T, B = P -> C[d, c16] = sum_k V[k, d] * P[c16, k]) ----
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const hip_wh8 v0_v = *reinterpret_cast<const hip_wh8*>(&sm.vt[m * 16 + c16][kh * 8]);
+            const hip_wh8 v1_v = *reinterpret_cast<const hip_wh8*>(&sm.vt[m * 16 + c16][16 + kh * 8]);
+            o_reg[m] = hip_wmma16(v0_v, p0_h, o_reg[m]);
+            o_reg[m] = hip_wmma16(v1_v, p1_h, o_reg[m]);
+        }
+        __syncthreads();
+    }
+
+    if (tok < n) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        float* dst = out + ((size_t) tok * (size_t) n_head + (size_t) qh) * kHipD;
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const float4 y0 = make_float4(o_reg[m][0] * inv_l, o_reg[m][1] * inv_l,
+                                          o_reg[m][2] * inv_l, o_reg[m][3] * inv_l);
+            const float4 y1 = make_float4(o_reg[m][4] * inv_l, o_reg[m][5] * inv_l,
+                                          o_reg[m][6] * inv_l, o_reg[m][7] * inv_l);
+            *reinterpret_cast<float4*>(dst + m * 16 + kh * 8) = y0;
+            *reinterpret_cast<float4*>(dst + m * 16 + kh * 8 + 4) = y1;
+        }
+    }
+#endif
+}
+
+template <bool IS_Q8>
+bool hip_run_fattn(const float* q, Kvq8 kq8, Kvq8 vq8, const uint16_t* k_f16, const uint16_t* v_f16,
+                   int64_t pos, int n, float* out, int dim, int n_head, int kv_heads, float scale, void* stream) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__HIP_PLATFORM_AMD__)
+    if (n <= 0 || dim != kHipD || kv_heads <= 0) return false;
+    const bool g8 = (n_head == 8 * kv_heads);
+    const bool g16 = (n_head == 16 * kv_heads);
+    if (!g8 && !g16) return false;
+    if (!hip_device_is_gfx12_wmma()) return false;
+    if constexpr (IS_Q8) {
+        if (!kq8.codes || !kq8.scales || !vq8.codes || !vq8.scales) return false;
+    } else {
+        if (!k_f16 || !v_f16) return false;
+    }
+    const size_t def_rs = (size_t) kv_heads * kHipD;
+    const size_t kcs = IS_Q8 ? (kq8.rs ? kq8.rs : def_rs) : def_rs;
+    const size_t vcs = IS_Q8 ? (vq8.rs ? vq8.rs : def_rs) : def_rs;
+    const float scale_log2 = scale * kHipLog2E;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (g8) {
+        constexpr int kBqTok = kHipBQ / 8;
+        const dim3 grid((n + kBqTok - 1) / kBqTok, kv_heads);
+        hip_fattn_d256_kernel<IS_Q8, 8><<<grid, 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_f16, v_f16, kcs, vcs, pos, n, out, n_head, kv_heads,
+            scale_log2);
+    } else {
+        constexpr int kBqTok = kHipBQ / 16;
+        const dim3 grid((n + kBqTok - 1) / kBqTok, kv_heads);
+        hip_fattn_d256_kernel<IS_Q8, 16><<<grid, 128, 0, s>>>(
+            q, kq8.codes, kq8.scales, vq8.codes, vq8.scales, k_f16, v_f16, kcs, vcs, pos, n, out, n_head, kv_heads,
+            scale_log2);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("hip fattn: ") + cudaGetErrorString(e));
+    return true;
+#else
+    (void) q; (void) kq8; (void) vq8; (void) k_f16; (void) v_f16; (void) pos; (void) n; (void) out;
+    (void) dim; (void) n_head; (void) kv_heads; (void) scale; (void) stream;
+    return false;
+#endif
+}
+
+}  // namespace
+
+bool fattn_fits(int dim, int n_head, int kv_heads, int rows, size_t) {
+    return rows > 0 && dim == kHipD && kv_heads > 0 &&
+           (n_head == 8 * kv_heads || n_head == 16 * kv_heads) && hip_device_is_gfx12_wmma();
+}
 
 bool fdec_fits(int, int, int, int, size_t) { return false; }
 
@@ -1386,13 +1749,14 @@ bool fdec_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, cons
     return false;
 }
 
-bool fattn_q8(const float*, Kvq8, Kvq8, int64_t, int, float*, int, int, int, float, float*, size_t, void*) {
-    return false;
+bool fattn_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, float* out, int dim, int n_head, int kv_heads,
+              float scale, float*, size_t, void* stream) {
+    return hip_run_fattn<true>(q, kq8, vq8, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale, stream);
 }
 
-bool fattn_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, float*, int, int, int, float, float*,
-               size_t, void*) {
-    return false;
+bool fattn_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, float* out, int dim,
+               int n_head, int kv_heads, float scale, float*, size_t, void* stream) {
+    return hip_run_fattn<false>(q, {}, {}, keys, vals, pos, n, out, dim, n_head, kv_heads, scale, stream);
 }
 
 bool fattn_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, float*, int, int, int, float, float*,

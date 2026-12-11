@@ -693,8 +693,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_iq_slot_lanes_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME poly_iq_slot_lanes_test COMMAND poly_iq_slot_lanes_test)
     set_tests_properties(poly_iq_slot_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
-
-    # Opt-in sm_120 (and sm_80+) 0-ULP 4-bit bit-plane LM head parity (Q8_0, Q4_K, Q5_K, Q6_K) + --bench mode
+  endif()
+  # Poly-owned 2-launch fused MoE grouped kernels (STRATA_POLY_MOE_FUSED=1) vs default moe_card sequence (no model)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    # Opt-in sm_120 (and sm_80+ / HIP wave32) 0-ULP 4-bit bit-plane LM head parity (Q8_0, Q4_K, Q5_K, Q6_K) + --bench mode
     add_executable(poly_qwen4_lm_head_sm120_test src/poly/qwen4_lm_head_sm120_test.cu
                                                  src/poly/qwen4_lm_head_sm120.cu src/poly/kernels.cu)
     target_include_directories(poly_qwen4_lm_head_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -703,9 +705,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                 ${_strata_gpu_runtime_target})
     add_test(NAME poly_qwen4_lm_head_sm120_test COMMAND poly_qwen4_lm_head_sm120_test)
     set_tests_properties(poly_qwen4_lm_head_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  endif()
-  # Poly-owned 2-launch fused MoE grouped kernels (STRATA_POLY_MOE_FUSED=1) vs default moe_card sequence (no model)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+
     add_executable(poly_moe_grouped_test src/poly/moe_grouped_test.cu src/poly/kernels.cu)
     target_include_directories(poly_moe_grouped_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_moe_grouped_test PRIVATE strata_poly_moe_grouped strata_kernels ${_strata_gpu_blas_target}

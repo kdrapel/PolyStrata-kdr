@@ -203,3 +203,41 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | 64k | 65,536 | 1311.8 | +167.0% | 64.88 | +65.8% | 78.0% | 0.0 | 58/84 | `dbdf966ba044d70b` |
 | 96k | 98,304 | 1300.8 | 75.57 | 66.67 | 128 | 77.8% | 0.0 | 63/97 | `78424248c7e681d3` |
 
+## Phase I - Round 10
+
+- **Date:** 2026-12-11T19:13:42+01:00
+- **Git commit:** `3db122c4cc1e8193e9334750d6f245bcdae84637` (dirty) (`feature/gfx1200-optims`) — [Benchmark] gfx1200 Round 9 full 4k-96k sweep and Rounds 1-9 evolution chart
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=64, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1`
+- **Notes:** RDNA4 (gfx12) WMMA Flash Attention (fattn_q8/fattn_f16) in fattn.cu: zero-transpose Q/S/P/O in VGPRs, 16 KiB reused LDS, causal early exit (dense_attn 477ms -> 30ms, 15.7x faster, exact 32/32 greedy parity)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1421.6 | +332.8% | 76.25 | +122.8% | 85.2% | 0.1 | 56/87 | `2254870f44b31394` |
+| 8k | 8,192 | 1302.2 | +254.8% | 112.61 | +189.3% | 82.8% | 0.1 | 103/107 | `2a114da46c944fed` |
+| 16k | 16,384 | 1366.5 | +240.7% | 69.81 | +106.1% | 83.7% | 0.0 | 68/89 | `d9f5904cf78882ac` |
+
+## Phase I - Round 10b
+
+- **Date:** 2026-12-11T19:29:20+01:00
+- **Git commit:** `3db122c4cc1e8193e9334750d6f245bcdae84637` (dirty) (`feature/gfx1200-optims`) — [Benchmark] gfx1200 Round 9 full 4k-96k sweep and Rounds 1-9 evolution chart
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=64, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_LM_HEAD_SM120=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1`
+- **Notes:** RDNA4 WMMA Flash Attention (fattn_q8/f16) + HIP wave32 0-ULP 4-bit Bit-Plane LM Head (STRATA_POLY_LM_HEAD_SM120=1: Q6_K 1.43x-3.19x faster, all 8 parity suites 0-ULP PASS)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1355.0 | +312.5% | 54.42 | +59.0% | 81.7% | 0.3 | 54/77 | `5fbb93a33d87375b` |
+| 8k | 8,192 | 1244.7 | +239.2% | 69.79 | +79.3% | 80.3% | 0.1 | 76/93 | `35c2ce5d8e7b8d79` |
+| 16k | 16,384 | 1298.4 | +223.7% | 54.70 | +61.5% | 80.3% | 0.1 | 63/82 | `f22a4643e638d5c9` |
+
