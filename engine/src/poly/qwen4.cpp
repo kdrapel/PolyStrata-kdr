@@ -134,8 +134,8 @@ namespace {
 struct Q4Prof {
     bool on = false;
     cudaEvent_t e0 = nullptr, e1 = nullptr;
-    double pf[10] = {}, dc[10] = {};
-    int pf_n[10] = {}, dc_n[10] = {};
+    double pf[15] = {}, dc[15] = {};
+    int pf_n[15] = {}, dc_n[15] = {};
     static Q4Prof& get() {
         static Q4Prof p;
         return p;
@@ -170,12 +170,13 @@ struct Q4Prof {
     }
     void dump() {
         if (!on) return;
-        static const char* names[10] = {
+        static const char* names[15] = {
             "ple", "gr_attn", "gdn", "attn", "gr_ffn",
-            "gr_norm", "gr_down", "gr_up", "gr_gate_mean", "gr_silu"
+            "gr_norm", "gr_down", "gr_up", "gr_gate_mean", "gr_silu",
+            "attn_proj", "qsa_score", "qsa_topk", "qsa_attend", "dense_attn"
         };
         std::fprintf(stderr, "\n=== STRATA_POLY_Q4_PROF ===\n");
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < 15; ++i) {
             if (pf_n[i] || dc_n[i])
                 std::fprintf(stderr, "  %-13s | prefill: %8.1f ms (%5d calls) | decode: %8.1f ms (%5d calls)\n",
                              names[i], pf[i], pf_n[i], dc[i], dc_n[i]);
@@ -3926,10 +3927,14 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         for (int off = 0; off < n; off += q_chunk) {
             const int m = std::min(q_chunk, n - off);
+            Q4Prof::get().begin(st_);
             q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
                          idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+            Q4Prof::get().end(11, n, st_);
+            Q4Prof::get().begin(st_);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                         top_blocks, B.idx_block, pos + off, m, st_, at);
+            Q4Prof::get().end(12, n, st_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             if (try_v3_fused) {
                 const float* qg_sub = qg_ + (size_t) off * (2 * hq);
@@ -3974,9 +3979,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             } else
 #endif
             {
+                Q4Prof::get().begin(st_);
                 q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                               att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                               attn_scale_, 0, st_);
+                Q4Prof::get().end(13, n, st_);
             }
         }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -4006,12 +4013,14 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     } else if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
+        Q4Prof::get().begin(st_);
         if (!(fattn_ && (q8 ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
                                        score_floats_, st_)
                             : fattn_f16(q_, S.keys, S.vals, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
                                         score_, score_floats_, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
                          attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, q8 ? work_halves_ : 0);
+        Q4Prof::get().end(14, n, st_);
     } else if (!(fdec_ && pos >= fdec_from_ &&
                  (q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
                                attn_scale_, score_, score_floats_, st_)

@@ -1399,6 +1399,65 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
         float acc[G_MAX];
 #pragma unroll
         for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
+        if constexpr (IS_Q8 && G_MAX == 8) {
+            if (G == 8) {
+                const size_t vcs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
+                const size_t vss = vcs >> 5;
+                const size_t v_off = (size_t) kvh * dim + tid;
+                const size_t s_off = (size_t) kvh * (dim >> 5) + warp;
+                int c = 0;
+                for (; c + 3 < n_here; c += 4) {
+                    const size_t r0 = (size_t) scell[c + 0];
+                    const size_t r1 = (size_t) scell[c + 1];
+                    const size_t r2 = (size_t) scell[c + 2];
+                    const size_t r3 = (size_t) scell[c + 3];
+                    const float v0 = float(vq8.codes[r0 * vcs + v_off]) *
+                                     __half2float(__ushort_as_half(vq8.scales[r0 * vss + s_off]));
+                    const float v1 = float(vq8.codes[r1 * vcs + v_off]) *
+                                     __half2float(__ushort_as_half(vq8.scales[r1 * vss + s_off]));
+                    const float v2 = float(vq8.codes[r2 * vcs + v_off]) *
+                                     __half2float(__ushort_as_half(vq8.scales[r2 * vss + s_off]));
+                    const float v3 = float(vq8.codes[r3 * vcs + v_off]) *
+                                     __half2float(__ushort_as_half(vq8.scales[r3 * vss + s_off]));
+                    const float4 wa0 = *reinterpret_cast<const float4*>(&spt[c + 0][0]);
+                    const float4 wb0 = *reinterpret_cast<const float4*>(&spt[c + 0][4]);
+                    const float4 wa1 = *reinterpret_cast<const float4*>(&spt[c + 1][0]);
+                    const float4 wb1 = *reinterpret_cast<const float4*>(&spt[c + 1][4]);
+                    const float4 wa2 = *reinterpret_cast<const float4*>(&spt[c + 2][0]);
+                    const float4 wb2 = *reinterpret_cast<const float4*>(&spt[c + 2][4]);
+                    const float4 wa3 = *reinterpret_cast<const float4*>(&spt[c + 3][0]);
+                    const float4 wb3 = *reinterpret_cast<const float4*>(&spt[c + 3][4]);
+                    acc[0] = fmaf(wa3.x, v3, fmaf(wa2.x, v2, fmaf(wa1.x, v1, fmaf(wa0.x, v0, acc[0]))));
+                    acc[1] = fmaf(wa3.y, v3, fmaf(wa2.y, v2, fmaf(wa1.y, v1, fmaf(wa0.y, v0, acc[1]))));
+                    acc[2] = fmaf(wa3.z, v3, fmaf(wa2.z, v2, fmaf(wa1.z, v1, fmaf(wa0.z, v0, acc[2]))));
+                    acc[3] = fmaf(wa3.w, v3, fmaf(wa2.w, v2, fmaf(wa1.w, v1, fmaf(wa0.w, v0, acc[3]))));
+                    acc[4] = fmaf(wb3.x, v3, fmaf(wb2.x, v2, fmaf(wb1.x, v1, fmaf(wb0.x, v0, acc[4]))));
+                    acc[5] = fmaf(wb3.y, v3, fmaf(wb2.y, v2, fmaf(wb1.y, v1, fmaf(wb0.y, v0, acc[5]))));
+                    acc[6] = fmaf(wb3.z, v3, fmaf(wb2.z, v2, fmaf(wb1.z, v1, fmaf(wb0.z, v0, acc[6]))));
+                    acc[7] = fmaf(wb3.w, v3, fmaf(wb2.w, v2, fmaf(wb1.w, v1, fmaf(wb0.w, v0, acc[7]))));
+                }
+                for (; c < n_here; ++c) {
+                    const size_t r0 = (size_t) scell[c];
+                    const float v = float(vq8.codes[r0 * vcs + v_off]) *
+                                    __half2float(__ushort_as_half(vq8.scales[r0 * vss + s_off]));
+                    const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                    const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                    acc[0] = fmaf(wa.x, v, acc[0]);
+                    acc[1] = fmaf(wa.y, v, acc[1]);
+                    acc[2] = fmaf(wa.z, v, acc[2]);
+                    acc[3] = fmaf(wa.w, v, acc[3]);
+                    acc[4] = fmaf(wb.x, v, acc[4]);
+                    acc[5] = fmaf(wb.y, v, acc[5]);
+                    acc[6] = fmaf(wb.z, v, acc[6]);
+                    acc[7] = fmaf(wb.w, v, acc[7]);
+                }
+                for (int h = 0; h < G; ++h) {
+                    const size_t slot = ((size_t) qi * n_head + (size_t) kvh * G + h) * n_chunks + chunk;
+                    part_acc[slot * dim + tid] = acc[h];
+                }
+                return;
+            }
+        }
         for (int c = 0; c < n_here; ++c) {
             const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
             if ((G & 3) == 0) {
@@ -1497,6 +1556,22 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     // 4, 2, 1), so every score has the same bits.
     static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
     constexpr bool g8 = G8;
+#if defined(__HIP_PLATFORM_AMD__)
+    typedef _Float16 qsa_f16x2 __attribute__((ext_vector_type(2)));
+    qsa_f16x2 qr_h2[8][4];
+    if constexpr (g8) {
+        const int d0 = lane * 8;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float q0 = (d0 < dim) ? sq[h][d0 + 2 * j] : 0.0f;
+                const float q1 = (d0 < dim) ? sq[h][d0 + 2 * j + 1] : 0.0f;
+                qr_h2[h][j] = qsa_f16x2{(_Float16) q0, (_Float16) q1};
+            }
+        }
+    }
+#else
     float qr[8][8];
     if constexpr (g8) {
         const int d0 = lane * 8;
@@ -1506,6 +1581,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
         }
     }
+#endif
 
     for (int c0 = 0; c0 < n_ids; c0 += kQsaChunk) {
         const int n_here = min(kQsaChunk, n_ids - c0);
@@ -1524,6 +1600,37 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                 for (int h = 0; h < 8; ++h) dot[h] = 0.0f;
                 const int d0 = lane * 8;
                 if (d0 < dim) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    qsa_f16x2 kh2[4];
+                    if constexpr (IS_Q8) {
+                        const size_t kcs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
+                        const size_t kss = kcs >> 5;
+                        const int8_t* cp = kq8.codes + row * kcs + (size_t) kvh * dim + d0;
+                        const float ksc = __half2float(__ushort_as_half(kq8.scales[row * kss + (size_t) kvh * (dim >> 5) + (d0 >> 5)]));
+                        const uint2 raw = *reinterpret_cast<const uint2*>(cp);
+                        const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            kh2[j] = qsa_f16x2{(_Float16) (float(b[2 * j]) * ksc),
+                                               (_Float16) (float(b[2 * j + 1]) * ksc)};
+                        }
+                    } else {
+                        const uint16_t* kp = keys + row * (size_t) (n_kv * dim) + (size_t) kvh * dim + d0;
+                        const uint4 raw = *reinterpret_cast<const uint4*>(kp);
+                        const qsa_f16x2* h2 = reinterpret_cast<const qsa_f16x2*>(&raw);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) kh2[j] = h2[j];
+                    }
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        float d_acc = 0.0f;
+                        d_acc = __builtin_amdgcn_fdot2(kh2[0], qr_h2[h][0], d_acc, false);
+                        d_acc = __builtin_amdgcn_fdot2(kh2[1], qr_h2[h][1], d_acc, false);
+                        d_acc = __builtin_amdgcn_fdot2(kh2[2], qr_h2[h][2], d_acc, false);
+                        d_acc = __builtin_amdgcn_fdot2(kh2[3], qr_h2[h][3], d_acc, false);
+                        dot[h] = d_acc;
+                    }
+#else
                     float k8[8];
                     load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
 #pragma unroll
@@ -1531,6 +1638,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                         dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
                                   k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
                     }
+#endif
                 }
                 const bool b16 = (lane & 16) != 0;
                 float r4[4];
@@ -1601,18 +1709,75 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         if (tid < dim) {
             for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
             if constexpr (g8) {
-                for (int c = 0; c < n_here; ++c) {
-                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
-                    const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
-                    const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
-                    acc[0] = fmaf(wa.x, v, acc[0]);
-                    acc[1] = fmaf(wa.y, v, acc[1]);
-                    acc[2] = fmaf(wa.z, v, acc[2]);
-                    acc[3] = fmaf(wa.w, v, acc[3]);
-                    acc[4] = fmaf(wb.x, v, acc[4]);
-                    acc[5] = fmaf(wb.y, v, acc[5]);
-                    acc[6] = fmaf(wb.z, v, acc[6]);
-                    acc[7] = fmaf(wb.w, v, acc[7]);
+                if constexpr (IS_Q8) {
+                    const size_t vcs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
+                    const size_t vss = vcs >> 5;
+                    const size_t v_off = (size_t) kvh * dim + tid;
+                    const size_t s_off = (size_t) kvh * (dim >> 5) + warp;
+                    int c = 0;
+                    for (; c + 3 < n_here; c += 4) {
+                        const size_t r0 = (size_t) scell[c + 0];
+                        const size_t r1 = (size_t) scell[c + 1];
+                        const size_t r2 = (size_t) scell[c + 2];
+                        const size_t r3 = (size_t) scell[c + 3];
+                        const int8_t b0 = vq8.codes[r0 * vcs + v_off];
+                        const int8_t b1 = vq8.codes[r1 * vcs + v_off];
+                        const int8_t b2 = vq8.codes[r2 * vcs + v_off];
+                        const int8_t b3 = vq8.codes[r3 * vcs + v_off];
+                        const float sc0 = __half2float(__ushort_as_half(vq8.scales[r0 * vss + s_off]));
+                        const float sc1 = __half2float(__ushort_as_half(vq8.scales[r1 * vss + s_off]));
+                        const float sc2 = __half2float(__ushort_as_half(vq8.scales[r2 * vss + s_off]));
+                        const float sc3 = __half2float(__ushort_as_half(vq8.scales[r3 * vss + s_off]));
+                        const float v0 = float(b0) * sc0;
+                        const float v1 = float(b1) * sc1;
+                        const float v2 = float(b2) * sc2;
+                        const float v3 = float(b3) * sc3;
+                        const float4 wa0 = *reinterpret_cast<const float4*>(&spt[c + 0][0]);
+                        const float4 wb0 = *reinterpret_cast<const float4*>(&spt[c + 0][4]);
+                        const float4 wa1 = *reinterpret_cast<const float4*>(&spt[c + 1][0]);
+                        const float4 wb1 = *reinterpret_cast<const float4*>(&spt[c + 1][4]);
+                        const float4 wa2 = *reinterpret_cast<const float4*>(&spt[c + 2][0]);
+                        const float4 wb2 = *reinterpret_cast<const float4*>(&spt[c + 2][4]);
+                        const float4 wa3 = *reinterpret_cast<const float4*>(&spt[c + 3][0]);
+                        const float4 wb3 = *reinterpret_cast<const float4*>(&spt[c + 3][4]);
+                        acc[0] = fmaf(wa3.x, v3, fmaf(wa2.x, v2, fmaf(wa1.x, v1, fmaf(wa0.x, v0, acc[0]))));
+                        acc[1] = fmaf(wa3.y, v3, fmaf(wa2.y, v2, fmaf(wa1.y, v1, fmaf(wa0.y, v0, acc[1]))));
+                        acc[2] = fmaf(wa3.z, v3, fmaf(wa2.z, v2, fmaf(wa1.z, v1, fmaf(wa0.z, v0, acc[2]))));
+                        acc[3] = fmaf(wa3.w, v3, fmaf(wa2.w, v2, fmaf(wa1.w, v1, fmaf(wa0.w, v0, acc[3]))));
+                        acc[4] = fmaf(wb3.x, v3, fmaf(wb2.x, v2, fmaf(wb1.x, v1, fmaf(wb0.x, v0, acc[4]))));
+                        acc[5] = fmaf(wb3.y, v3, fmaf(wb2.y, v2, fmaf(wb1.y, v1, fmaf(wb0.y, v0, acc[5]))));
+                        acc[6] = fmaf(wb3.z, v3, fmaf(wb2.z, v2, fmaf(wb1.z, v1, fmaf(wb0.z, v0, acc[6]))));
+                        acc[7] = fmaf(wb3.w, v3, fmaf(wb2.w, v2, fmaf(wb1.w, v1, fmaf(wb0.w, v0, acc[7]))));
+                    }
+                    for (; c < n_here; ++c) {
+                        const size_t r0 = (size_t) scell[c];
+                        const float v = float(vq8.codes[r0 * vcs + v_off]) *
+                                        __half2float(__ushort_as_half(vq8.scales[r0 * vss + s_off]));
+                        const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                        const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                        acc[0] = fmaf(wa.x, v, acc[0]);
+                        acc[1] = fmaf(wa.y, v, acc[1]);
+                        acc[2] = fmaf(wa.z, v, acc[2]);
+                        acc[3] = fmaf(wa.w, v, acc[3]);
+                        acc[4] = fmaf(wb.x, v, acc[4]);
+                        acc[5] = fmaf(wb.y, v, acc[5]);
+                        acc[6] = fmaf(wb.z, v, acc[6]);
+                        acc[7] = fmaf(wb.w, v, acc[7]);
+                    }
+                } else {
+                    for (int c = 0; c < n_here; ++c) {
+                        const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                        const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                        const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                        acc[0] = fmaf(wa.x, v, acc[0]);
+                        acc[1] = fmaf(wa.y, v, acc[1]);
+                        acc[2] = fmaf(wa.z, v, acc[2]);
+                        acc[3] = fmaf(wa.w, v, acc[3]);
+                        acc[4] = fmaf(wb.x, v, acc[4]);
+                        acc[5] = fmaf(wb.y, v, acc[5]);
+                        acc[6] = fmaf(wb.z, v, acc[6]);
+                        acc[7] = fmaf(wb.w, v, acc[7]);
+                    }
                 }
             } else {
                 for (int c = 0; c < n_here; ++c) {
