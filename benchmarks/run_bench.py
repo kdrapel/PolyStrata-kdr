@@ -79,9 +79,9 @@ def git_info() -> dict[str, Any]:
     }
 
 
-def ensure_prompts(tokenizer_dir: Path, lengths: list[int]) -> dict[int, Path]:
+def ensure_prompts(tokenizer_dir: Path, lengths: list[int], prompt_mode: str = "tail") -> dict[int, Path]:
     PROMPT_DIR.mkdir(parents=True, exist_ok=True)
-    max_len = max(lengths)
+    max_len = max(max(lengths), max(DEFAULT_LENGTHS))
     master_file = PROMPT_DIR / f"corpus_tokens_{max_len}.json"
 
     if master_file.exists():
@@ -140,12 +140,14 @@ def ensure_prompts(tokenizer_dir: Path, lengths: list[int]) -> dict[int, Path]:
 
     prompt_files: dict[int, Path] = {}
     for n in lengths:
-        pf = PROMPT_DIR / f"prompt_{n}.txt"
+        fname = f"prompt_tail_{n}.txt" if prompt_mode == "tail" else f"prompt_{n}.txt"
+        pf = PROMPT_DIR / fname
         if not pf.exists():
             prefix_n = n - len(suffix_ids)
             if prefix_n < 0 or prefix_n > len(corpus_ids):
                 raise ValueError(f"Cannot build prompt of length {n} (corpus={len(corpus_ids)})")
-            toks = corpus_ids[:prefix_n] + suffix_ids
+            body = corpus_ids[-prefix_n:] if (prompt_mode == "tail" and prefix_n > 0) else corpus_ids[:prefix_n]
+            toks = body + suffix_ids
             assert len(toks) == n
             pf.write_text(",".join(str(x) for x in toks), encoding="utf-8")
         prompt_files[n] = pf
@@ -260,6 +262,11 @@ def run_single(
         ):
             startup_notes.append(line.strip())
 
+    draft_accepted = int(m.group("draft_right"))
+    draft_total = int(m.group("draft_total"))
+    verify_steps_est = max(1, generated_tokens - draft_accepted)
+    ms_per_step = decode_ms / verify_steps_est if decode_ms > 0 else 0.0
+
     rec = {
         "context_label": f"{length // 1024}k",
         "prompt_tokens": prompt_tokens,
@@ -269,6 +276,8 @@ def run_single(
         "generated_tokens": generated_tokens,
         "decode_tok_s": decode_tok_s,
         "decode_ms": round(decode_ms, 1),
+        "verify_steps_est": verify_steps_est,
+        "ms_per_step": round(ms_per_step, 2),
         "finish": m.group("finish"),
         "vram_expert_hit_pct": float(m.group("vram_hit_pct")),
         "cpu_expert_ms_per_tok": float(m.group("cpu_ms")),
@@ -277,8 +286,8 @@ def run_single(
         "ahead_sent": int(m.group("ahead_sent")),
         "ahead_used": int(m.group("ahead_used")),
         "left_out": int(m.group("left_out")),
-        "draft_accepted": int(m.group("draft_right")),
-        "draft_total": int(m.group("draft_total")),
+        "draft_accepted": draft_accepted,
+        "draft_total": draft_total,
         "wall_time_s": round(wall_s, 2),
         "output_tokens_sha256": out_hash,
         "summary_line": summary_line,
@@ -287,9 +296,9 @@ def run_single(
 
     print(
         f"    {rec['context_label']:>3s}: prefill {prefill_tok_s:7.1f} tok/s ({prefill_ms/1000:.2f}s) | "
-        f"decode {decode_tok_s:6.2f} tok/s ({generated_tokens} tok) | "
+        f"decode {decode_tok_s:6.2f} tok/s ({ms_per_step:4.1f} ms/step) | "
         f"VRAM hits {rec['vram_expert_hit_pct']:5.1f}% | CPU {rec['cpu_expert_ms_per_tok']:5.1f} ms/tok | "
-        f"drafts {rec['draft_accepted']}/{rec['draft_total']} | wall {wall_s:.1f}s",
+        f"drafts {draft_accepted}/{draft_total} | wall {wall_s:.1f}s",
         flush=True,
     )
     return rec
@@ -375,6 +384,12 @@ def main() -> int:
     ap.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="Path to profile JSON")
     ap.add_argument("--lengths", type=int, nargs="+", default=DEFAULT_LENGTHS, help="Prompt token lengths")
     ap.add_argument("--max-new", type=int, default=128, help="Tokens to generate per prompt")
+    ap.add_argument(
+        "--prompt-mode",
+        choices=("tail", "head"),
+        default="tail",
+        help="tail (default): prepend earlier context before a fixed final 4k block so draft difficulty stays identical across lengths; head: legacy prefix slice",
+    )
     ap.add_argument("--extra-arg", action="append", default=[], help="Extra CLI arg passed to strata-poly")
     ap.add_argument("--env", action="append", default=[], help="Extra KEY=VALUE env override for strata-poly")
     ap.add_argument("--notes", default="", help="Optional notes recorded with this run")
@@ -418,9 +433,9 @@ def main() -> int:
     print(f"==> Git       : {g['hash']} ({'dirty' if g['tracked_dirty'] else 'clean'})")
     print(f"==> Engine    : {exe}")
     print(f"==> Model     : {model_name}")
-    print(f"==> Lengths   : {args.lengths}")
+    print(f"==> Lengths   : {args.lengths} (prompt_mode={args.prompt_mode})")
 
-    prompt_files = ensure_prompts(tokenizer_dir, args.lengths)
+    prompt_files = ensure_prompts(tokenizer_dir, args.lengths, prompt_mode=args.prompt_mode)
     gpu_info = probe_gpu(exe.parent, env)
 
     gguf_size = Path(model).stat().st_size if Path(model).exists() else None

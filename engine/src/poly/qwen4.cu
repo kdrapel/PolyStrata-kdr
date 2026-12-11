@@ -973,6 +973,50 @@ q4_qsa_score_kernel(const float* __restrict__ idx_q, const float* __restrict__ i
     if (lane == 0) score[(size_t) t * score_stride + b] = total * inv_sqrt_d;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Multi-row decode indexer scoring (idx_dim == 128, 2 <= rows <= 15): reads idx_pool[b] ONCE into registers
+// and scores all `rows` query tokens in a single pass, cutting idx_pool DRAM bandwidth by `rows`x (0-ULP exact).
+__global__ void __launch_bounds__(256)
+q4_qsa_score_decode_kernel(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+                           float* __restrict__ score, int score_stride, int max_blocks,
+                           int idx_heads, int idx_dim, int idx_block, long long pos, int rows,
+                           const long long* __restrict__ at) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x * 8 + warp;
+    if (b >= max_blocks) return;
+
+    const long long p0 = at ? at[0] : pos;
+    const long long nv_last = (p0 + rows) / idx_block;
+    if (b >= nv_last) {
+        if (lane == 0) {
+            for (int t = 0; t < rows; ++t) score[(size_t) t * score_stride + b] = -INFINITY;
+        }
+        return;
+    }
+
+    const float4 k4 = *reinterpret_cast<const float4*>(idx_pool + (size_t) b * 128 + lane * 4);
+    const float inv_sqrt_d = rsqrtf(float(idx_dim));
+
+    for (int t = 0; t < rows; ++t) {
+        const long long nv = (p0 + t + 1) / idx_block;
+        if (b >= nv) {
+            if (lane == 0) score[(size_t) t * score_stride + b] = -INFINITY;
+            continue;
+        }
+        const float* qt = idx_q + (size_t) t * idx_heads * 128;
+        float total = 0.0f;
+        for (int h = 0; h < idx_heads; ++h) {
+            const float4 q4 = *reinterpret_cast<const float4*>(qt + h * 128 + lane * 4);
+            float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            d = warp_sum(d);
+            total += (d > 0.0f ? d : 0.0f);
+        }
+        if (lane == 0) score[(size_t) t * score_stride + b] = total * inv_sqrt_d;
+    }
+}
+#endif
+
 // The same scores for a batch of rows, idx_dim 128 (Qwen4's indexer): a CTA scores 32 rows against 64 pooled blocks
 // from shared memory, a thread two rows by four blocks, so a block's 512 bytes are read from memory once a CTA instead
 // of once a row. A head's dot product is the 32 four-term partials q4_qsa_score_kernel's lanes form, added in the
@@ -1211,33 +1255,45 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     uint32_t prefix = 0u;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) hist[warp][i * 32 + lane] = 0;
         const uint32_t hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
         const uint32_t pfx_hi = prefix & hi_mask;
-        for (int b = tid; b < nv; b += 512) {
-            const uint32_t k = order_key(sc[b]);
-            const bool match = (k & hi_mask) == pfx_hi;
-            const uint32_t bin = (k >> shift) & 255u;
-            if (shift == 24) {
-                const uint32_t b0 = __shfl_sync(0xffffffffu, bin, 0);
-                if (__ballot_sync(0xffffffffu, bin == b0) == 0xffffffffu && (b - lane + 31) < nv) {
-                    if (lane == 0) hist[warp][b0] += 32;
-                } else {
+        if (shift >= 16) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) hist[warp][i * 32 + lane] = 0;
+            for (int b = tid; b < nv; b += 512) {
+                const uint32_t k = order_key(sc[b]);
+                const bool match = (k & hi_mask) == pfx_hi;
+                const uint32_t bin = (k >> shift) & 255u;
+                if (shift == 24) {
+                    const uint32_t b0 = __shfl_sync(0xffffffffu, bin, 0);
+                    if (__ballot_sync(0xffffffffu, bin == b0) == 0xffffffffu && (b - lane + 31) < nv) {
+                        if (lane == 0) hist[warp][b0] += 32;
+                    } else {
+                        atomicAdd(&hist[warp][bin], 1);
+                    }
+                } else if (match) {
                     atomicAdd(&hist[warp][bin], 1);
                 }
-            } else if (match) {
-                atomicAdd(&hist[warp][bin], 1);
             }
-        }
-        __syncthreads();
-        if (tid < 256) {
-            int s = 0;
+            __syncthreads();
+            if (tid < 256) {
+                int s = 0;
 #pragma unroll
-            for (int w = 0; w < 16; ++w) s += hist[w][tid];
-            hist_sum[tid] = s;
+                for (int w = 0; w < 16; ++w) s += hist[w][tid];
+                hist_sum[tid] = s;
+            }
+            __syncthreads();
+        } else {
+            // Sparse passes (shift == 8, 0): typically <100 elements match pfx_hi, so accumulate directly
+            // into hist_sum[256] and skip zeroing/reducing all 16x256 per-warp bins.
+            if (tid < 256) hist_sum[tid] = 0;
+            __syncthreads();
+            for (int b = tid; b < nv; b += 512) {
+                const uint32_t k = order_key(sc[b]);
+                if ((k & hi_mask) == pfx_hi) atomicAdd(&hist_sum[(k >> shift) & 255u], 1);
+            }
+            __syncthreads();
         }
-        __syncthreads();
         if (tid == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
@@ -3653,6 +3709,14 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
         launched("q4_qsa_score");
         return;
     }
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (idx_dim == 128 && rows >= 2 && rows < 16) {
+        q4_qsa_score_decode_kernel<<<grid_div(max_blocks, 8), 256, 0, cs(stream)>>>(
+            idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, rows, at);
+        launched("q4_qsa_score");
+        return;
+    }
+#endif
     const dim3 blocks(grid_div(max_blocks, 8), rows);
     q4_qsa_score_kernel<<<blocks, 256, 0, cs(stream)>>>(
         idx_q, idx_pool, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block, (long long) pos, at);
@@ -4090,7 +4154,15 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || n_embd <= 0 || (n_embd % 4) != 0 || hc_lr <= 0 || hc_lr > 512)
         return false;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    // On HIP GPUs with <= n_embd/32 CUs (e.g. 32-CU gfx1200, blocks32=64), q4_gr_up_*_fast_kernel is a
+    // single-launch kernel with zero global __threadfence()/q8_cnt atomics and zero DRAM re-reads.
+    const bool hip_up_fast = ((n_embd % 32) == 0) && (q4_device_sm_count() <= (n_embd >> 5)) &&
+                             (g_gr_fast_override.load(std::memory_order_relaxed) != 0);
+    const bool fast = (q4_gr_fast_active() || hip_up_fast) && ((n_embd % 32) == 0);
+#else
     const bool fast = q4_gr_fast_active() && ((n_embd % 32) == 0);
+#endif
     if (mixed_xq != nullptr && ((n_embd % 32) != 0 || (!fast && q8_cnt == nullptr))) return false;
 
     if (fast) {

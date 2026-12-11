@@ -307,3 +307,24 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | 64k | 65,536 | 1313.4 | +167.3% | 143.02 | +265.6% | 90.4% | 0.0 | 108/110 | `5ed5f02aa7ee259b` |
 | 96k | 98,304 | 1286.6 | 76.41 | 70.69 | 128 | 90.3% | 0.0 | 59/82 | `64e1e49014e8d6eb` |
 
+## Phase I - Round 12
+
+- **Date:** 2026-12-11T23:07:38+01:00
+- **Git commit:** `b7101cd99e2cc9b0654df75d0f871909c90f4ac3` (dirty) (`feature/gfx1200-optims`) — [Docs] Add Quick Start and full qwen4-gfx1200.json parameter reference to README
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=128`
+- **Notes:** Multi-row q4_qsa_score_decode_kernel (-13.3% 96k decode, 0-ULP exact) + sparse-pass q4_qsa_topk_coal_kernel + single-launch HIP q4_gr_up_*_fast_kernel (no global threadfence/q8_cnt atomics)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1292.5 | +293.5% | 93.20 | +172.4% | 96.1% | 0.0 | 70/101 | `ce7bee21657c6f56` |
+| 8k | 8,192 | 1387.7 | +278.1% | 159.14 | +308.8% | 94.5% | 0.0 | 106/114 | `2a114da46c944fed` |
+| 16k | 16,384 | 1401.9 | +249.5% | 89.95 | +165.5% | 95.5% | 0.0 | 64/93 | `24fb9351962c4443` |
+| 32k | 32,768 | 1449.7 | +230.2% | 91.80 | +191.5% | 94.4% | 0.0 | 68/95 | `edc41ff783d3d794` |
+| 64k | 65,536 | 1352.9 | +175.4% | 158.42 | +305.0% | 90.4% | 0.0 | 108/110 | `5ed5f02aa7ee259b` |
+| 96k | 98,304 | 1360.1 | 72.28 | 77.52 | 128 | 89.2% | 0.0 | 63/93 | `a0f8164516136256` |
