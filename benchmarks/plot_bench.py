@@ -64,13 +64,40 @@ STYLES = {
         "zorder": 7,
     },
     "Phase I - Round 6": {
-        "label": "Round 6: + FOLLOW_EVERY=64 (lossless)",
+        "label": "Round 6: + FOLLOW_EVERY=64 (full sweep)",
+        "color": "#34d399",
+        "ls": "--",
+        "marker": "^",
+        "lw": 2.1,
+        "ms": 6.5,
+        "zorder": 8,
+    },
+    "Phase I - Round 7": {
+        "label": "Round 7: + GR i8m fusion + float4",
+        "color": "#f472b6",
+        "ls": ":",
+        "marker": "h",
+        "lw": 1.8,
+        "ms": 6.0,
+        "zorder": 9,
+    },
+    "Phase I - Round 8": {
+        "label": "Round 8: + RDNA4 GDN WMMA",
+        "color": "#facc15",
+        "ls": "-.",
+        "marker": "*",
+        "lw": 2.0,
+        "ms": 8.0,
+        "zorder": 10,
+    },
+    "Phase I - Round 9 (Full Sweep)": {
+        "label": "Round 9: + QSA fdot2 & 4x V-loop (full sweep)",
         "color": "#22c55e",
         "ls": "-",
         "marker": "^",
         "lw": 3.0,
         "ms": 8.5,
-        "zorder": 9,
+        "zorder": 12,
     },
 }
 
@@ -111,6 +138,8 @@ def main() -> int:
 
     for idx, run in enumerate(runs):
         phase = run["phase"]
+        if phase == "Phase I - Round 9":
+            continue  # superseded by Phase I - Round 9 (Full Sweep)
         st = STYLES.get(
             phase,
             {
@@ -142,7 +171,7 @@ def main() -> int:
             pps.append(m["prefill_tok_s"])
             if phase == "Phase I - Round 1":
                 r1_data[k] = (m["prefill_tok_s"], m["decode_tok_s"])
-            elif phase == "Phase I - Round 6":
+            elif phase == "Phase I - Round 9 (Full Sweep)":
                 r6_data[k] = (m["prefill_tok_s"], m["decode_tok_s"])
 
         ax_tg.plot(xs, tgs, label=st["label"], color=st["color"], linestyle=st["ls"],
@@ -151,7 +180,7 @@ def main() -> int:
                    marker=st["marker"], linewidth=st["lw"], markersize=st["ms"], zorder=st["zorder"])
 
         # Annotate key series cleanly (avoid cluttering overlapping mid-rounds)
-        if phase in ("Phase I - Round 1", "Phase I - Round 2", "Phase I - Round 6"):
+        if phase in ("Phase I - Round 1", "Phase I - Round 2", "Phase I - Round 9 (Full Sweep)"):
             for x, tg, pp in zip(xs, tgs, pps):
                 dx_tg, dx_pp = 0, 0
                 if phase == "Phase I - Round 1":
@@ -162,13 +191,13 @@ def main() -> int:
                         continue  # skip busy 4k-32k labels for R2, keep 64k & 96k
                     dy_tg = -15 if x == 64 else 10
                     dy_pp = 10
-                else:  # Round 6
-                    dy_tg = 11
-                    dy_pp = 14 if x in (4, 8) else 11
+                else:  # Round 9 Full Sweep
+                    dy_tg = 11 if x != 16 else -15
+                    dy_pp = 13 if x in (4, 8, 16) else 11
                     if x == 4:
-                        dx_pp = -6
+                        dx_pp = -4
                     elif x == 8:
-                        dx_pp = 8
+                        dx_pp = 6
                 ax_tg.annotate(f"{tg:.1f}", (x, tg), xytext=(dx_tg, dy_tg), textcoords="offset points",
                                ha="center", fontsize=9, fontweight="bold", color=st["color"])
                 ax_pp.annotate(f"{pp:.0f}", (x, pp), xytext=(dx_pp, dy_pp), textcoords="offset points",
@@ -184,31 +213,31 @@ def main() -> int:
     ax_tg.axhline(60.0, color=muted_col, linestyle="-.", linewidth=1.1, alpha=0.85, zorder=2)
     ax_tg.text(95, 61.2, "60 t/s target", color=muted_col, fontsize=9, style="italic", ha="right")
 
-    # Callout boxes for Round 6 wins
-    if 8 in r6_data and 8 in r1_data and 32 in r6_data and 96 in r6_data:
+    # Callout boxes for Round 9 wins
+    if 8 in r6_data and 8 in r1_data and 16 in r6_data and 32 in r6_data and 96 in r6_data:
         ax_tg.annotate(
-            f"R6 peak: {r6_data[8][1]:.1f} t/s @ 8k ({r6_data[8][1]/r1_data[8][1]:.2f}x R1)\n"
-            f"32k: {r6_data[32][1]:.1f} t/s ({r6_data[32][1]/r1_data[32][1]:.2f}x R1) | 96k: {r6_data[96][1]:.1f} t/s (unlocked!)",
+            f"R9 peak: {r6_data[8][1]:.1f} t/s @ 8k ({r6_data[8][1]/r1_data[8][1]:.2f}x R1)\n"
+            f"32k: {r6_data[32][1]:.1f} t/s | 96k: {r6_data[96][1]:.1f} t/s (unlocked!)",
             xy=(32, r6_data[32][1]),
-            xytext=(46, 95),
+            xytext=(42, 118),
             fontsize=9.0,
             fontweight="bold",
             color="#bbf7d0",
             bbox=dict(boxstyle="round,pad=0.45", facecolor="#14532d", edgecolor="#22c55e", alpha=0.92),
             arrowprops=dict(arrowstyle="->", color="#22c55e", lw=1.6),
-            zorder=11,
+            zorder=13,
         )
         ax_pp.annotate(
-            f"R6 prefill: {r6_data[32][0]:.0f} t/s @ 32k ({r6_data[32][0]/r1_data[32][0]:.2f}x R1)\n"
-            f"Flat 1,210+ t/s all the way to 96k ({r6_data[96][0]:.0f} t/s)!",
-            xy=(32, r6_data[32][0]),
-            xytext=(38, 1015),
+            f"R9 peak: {r6_data[16][0]:.0f} t/s @ 16k ({r6_data[16][0]/r1_data[16][0]:.2f}x R1)\n"
+            f"Flat 1,300+ t/s all the way to 96k ({r6_data[96][0]:.0f} t/s)!",
+            xy=(16, r6_data[16][0]),
+            xytext=(34, 1060),
             fontsize=9.0,
             fontweight="bold",
             color="#bbf7d0",
             bbox=dict(boxstyle="round,pad=0.45", facecolor="#14532d", edgecolor="#22c55e", alpha=0.92),
             arrowprops=dict(arrowstyle="->", color="#22c55e", lw=1.6),
-            zorder=11,
+            zorder=13,
         )
 
     xticks = sorted(all_x)
@@ -220,8 +249,8 @@ def main() -> int:
     ax_tg.set_xticks(xticks)
     ax_tg.set_xticklabels(xticklabels)
     ax_tg.set_xlim(0, 102)
-    ax_tg.set_ylim(0, 108)
-    ax_tg.legend(loc="lower left", fontsize=8.3, facecolor="#111827", edgecolor=spine_col, framealpha=0.92)
+    ax_tg.set_ylim(0, 162)
+    ax_tg.legend(loc="upper right", fontsize=7.8, facecolor="#111827", edgecolor=spine_col, framealpha=0.92)
 
     ax_pp.set_title("Prefill Speed (pp, tokens/sec)", fontsize=13, fontweight="bold", pad=12, color="#f8fafc")
     ax_pp.set_xlabel("Context Length (k tokens)", fontsize=11, labelpad=8)
@@ -229,11 +258,11 @@ def main() -> int:
     ax_pp.set_xticks(xticks)
     ax_pp.set_xticklabels(xticklabels)
     ax_pp.set_xlim(0, 102)
-    ax_pp.set_ylim(0, 1550)
-    ax_pp.legend(loc="lower center", bbox_to_anchor=(0.48, 0.02), fontsize=8.1, facecolor="#111827", edgecolor=spine_col, framealpha=0.92)
+    ax_pp.set_ylim(0, 1620)
+    ax_pp.legend(loc="lower center", bbox_to_anchor=(0.48, 0.02), fontsize=7.6, facecolor="#111827", edgecolor=spine_col, framealpha=0.92)
 
     fig.suptitle(
-        "Qwen4-35B-A3B (IQ3_XXS) on RX 9060 XT 16GB (gfx1200) — PolyStrata Phase I Rounds 1–6",
+        "Qwen4-35B-A3B (IQ3_XXS) on RX 9060 XT 16GB (gfx1200) — PolyStrata Phase I Rounds 1–9",
         fontsize=15,
         fontweight="bold",
         color="#f8fafc",
