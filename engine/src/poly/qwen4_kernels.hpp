@@ -395,7 +395,10 @@ bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_
                        float* out, int dim, int n_head, int n_kv, float scale, void* stream,
                        const float* qg = nullptr, void* q8_out = nullptr);
 
-// ---- 10. Opt-in CUDA SM80+ NInfer-Style Fused Chunk-16 GDN Prompt Recurrence (STRATA_POLY_GDN_PROMPT=1) ----
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// ---- 10. Opt-in CUDA SM80+ & AMD RDNA4 (gfx12) Fused Chunk-16 GDN Prompt Recurrence (STRATA_POLY_GDN_PROMPT=1) ----
 
 /// Returns true when STRATA_POLY_GDN_PROMPT is enabled (default OFF).
 bool q4_gdn_prompt_enabled();
@@ -416,7 +419,9 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream);
+#endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 // ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
 
 /// Returns true when STRATA_QSA_SELECT_V2 is enabled (default OFF).

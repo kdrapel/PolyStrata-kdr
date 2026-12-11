@@ -143,3 +143,22 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | 8k | 8,192 | 1238.4 | +237.4% | 126.61 | +225.2% | 82.9% | 0.0 | 97/105 | `fbccbb5e088b2622` |
 | 16k | 16,384 | 1288.6 | +221.3% | 75.11 | +121.7% | 83.2% | 0.0 | 64/97 | `2b8efef0a2e2d5c1` |
 
+## Phase I - Round 8
+
+- **Date:** 2026-12-11T18:21:21+01:00
+- **Git commit:** `bf924f6c8fce23c35f4a919ac8b2c57bffffd96f` (dirty) (`feature/gfx1200-optims`) — [Engine] gfx1200 Round 7: fused bit-exact GR i8m prefill quant + float4 GR kernels (1124-1289 pp)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=64, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1`
+- **Notes:** RDNA4 (gfx12) WMMA fused chunk-16 GDN prompt recurrence (qwen4_gdn_prompt_hip.cu, zero-transpose v_wmma_f32_16x16x16_f16_w32_gfx12, cuts gdn 16k prefill -33.8%)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1205.5 | +267.0% | 80.89 | +136.4% | 84.5% | 0.1 | 62/81 | `5bf687ae02e6ccd3` |
+| 8k | 8,192 | 1320.3 | +259.8% | 138.01 | +254.5% | 82.7% | 0.0 | 108/114 | `2a114da46c944fed` |
+| 16k | 16,384 | 1384.7 | +245.2% | 73.22 | +116.1% | 82.9% | 0.0 | 58/85 | `f926a528287131a2` |
+

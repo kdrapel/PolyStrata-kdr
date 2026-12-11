@@ -282,6 +282,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(strata_poly_kernels PUBLIC strata_poly_qwen4_opt)
+  elseif(STRATA_ENABLE_HIP)
+    target_sources(strata_poly_kernels PRIVATE src/poly/qwen4_gdn_prompt_hip.cu)
   endif()
 
   set(_strata_poly_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/poly/$<CONFIG>")

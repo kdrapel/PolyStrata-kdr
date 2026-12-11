@@ -2659,9 +2659,10 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
     }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Opt-in NInfer-style fused chunk-16 GDN prompt recurrence (STRATA_POLY_GDN_PROMPT=1): reads qkv_gate_ and
     // beta_alpha_ directly (skipping both q4_split_2d launches) and reuses dead qkv_ as scratch (0 extra VRAM).
+    // Active on CUDA SM80+ (qwen4_gdn_prompt.cu) and AMD RDNA4 gfx12 (qwen4_gdn_prompt_hip.cu).
     if (!rows_of_ && !recording_ && !snap_bits_ && n >= 16 && q4_gdn_prompt_enabled()) {
         const float* qkv_src = B.wqkv_gate.p ? qkv_gate_ : proj_;
         const int qkv_str = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : conv_dim_;
