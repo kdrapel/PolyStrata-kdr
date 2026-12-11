@@ -14,7 +14,8 @@
     "STRATA_POLY_FULL_GRAPH": "1",
     "STRATA_QWEN4_PLE_PREFETCH": "1",
     "STRATA_QWEN4_PLE_TRIM": "1",
-    "STRATA_POLY_MOE_FUSED": "1"
+    "STRATA_POLY_MOE_FUSED": "1",
+    "STRATA_POLY_FOLLOW_EVERY": "64"
   },
   "args": [
     "--model", "D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",

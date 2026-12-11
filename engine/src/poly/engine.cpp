@@ -5550,6 +5550,19 @@ void Engine::follow(int written) {
     // uploads themselves go on: the followers fill their slots, and unfreeze_experts() lets the next request's
     // first token claim them.
     if (freeze_experts_) return;
+    // Opt-in STRATA_POLY_FOLLOW_EVERY=N (0 = never swap/sync during decode, N > 0 = every N written tokens):
+    // avoids per-token sync_st("expert uses") + PCIe swap stalls on HIP while keeping --vram-pool KV growth intact.
+    static const int follow_every = [] {
+        const char* v = std::getenv("STRATA_POLY_FOLLOW_EVERY");
+        return (v && *v) ? std::atoi(v) : 1;
+    }();
+    if (follow_every == 0) return;
+    if (follow_every > 1) {
+        static int follow_acc = 0;
+        follow_acc += std::max(1, written);
+        if (follow_acc < follow_every) return;
+        follow_acc = 0;
+    }
     const size_t ne = (size_t) n_expert_;
 #if !defined(STRATA_GPU_METAL)
     // card_far_ or the doorbell: the calls routed on the card counted their picks on the card (moe_card()).  The
