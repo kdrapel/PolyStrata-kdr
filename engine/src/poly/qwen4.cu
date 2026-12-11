@@ -1180,6 +1180,127 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
 // (a count does not depend on the order it is made in), and one pass writes the selection in rounds of 256 consecutive
 // blocks, ranked by a prefix count over the CTA (a warp's ballot, then the warps before it). Blocks above the threshold
 // are taken, and of those equal to it the lowest-numbered, as the per-thread ranges of the other kernel take them.
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(512)
+q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
+                        int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                        int top_blocks, int idx_block, long long pos, const long long* __restrict__ at) {
+    // 16 warps x 256 bins = 16 KiB LDS: 16x lower atomic contention than a single 256-bin histogram,
+    // plus warp-uniform fast-path (__all_sync) to bypass LDS atomics on concentrated top-byte exponents.
+    __shared__ int hist[16][256];
+    __shared__ int hist_sum[256];
+    __shared__ int s_digit, s_above;
+    __shared__ uint32_t s_cnt[2][16];
+
+    const int qi = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const long long p = (at ? at[0] : pos) + qi;
+    const int n_kv = (int) (p + 1);
+    const int nv = n_kv / idx_block;
+    const int n_tail = n_kv - nv * idx_block;
+    int32_t* out = sel_ids + (size_t) qi * sel_cap;
+
+    if (nv <= top_blocks) {
+        if (tid == 0) sel_count[qi] = n_kv;
+        for (int j = tid; j < n_kv; j += 512) out[j] = j;
+        return;
+    }
+
+    const float* sc = score + (size_t) qi * score_stride;
+    uint32_t prefix = 0u;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hist[warp][i * 32 + lane] = 0;
+        const uint32_t hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
+        const uint32_t pfx_hi = prefix & hi_mask;
+        for (int b = tid; b < nv; b += 512) {
+            const uint32_t k = order_key(sc[b]);
+            const bool match = (k & hi_mask) == pfx_hi;
+            const uint32_t bin = (k >> shift) & 255u;
+            if (shift == 24) {
+                const uint32_t b0 = __shfl_sync(0xffffffffu, bin, 0);
+                if (__ballot_sync(0xffffffffu, bin == b0) == 0xffffffffu && (b - lane + 31) < nv) {
+                    if (lane == 0) hist[warp][b0] += 32;
+                } else {
+                    atomicAdd(&hist[warp][bin], 1);
+                }
+            } else if (match) {
+                atomicAdd(&hist[warp][bin], 1);
+            }
+        }
+        __syncthreads();
+        if (tid < 256) {
+            int s = 0;
+#pragma unroll
+            for (int w = 0; w < 16; ++w) s += hist[w][tid];
+            hist_sum[tid] = s;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int cum = above, d = 255;
+            for (; d > 0; --d) {
+                if (cum + hist_sum[d] >= top_blocks) break;
+                cum += hist_sum[d];
+            }
+            s_digit = d;
+            s_above = cum;
+        }
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+    }
+
+    const uint32_t thr = prefix;
+    const int eq_budget = top_blocks - above;
+    const unsigned lt = (1u << lane) - 1u;
+    int eq_seen = 0, written = 0, buf = 0;
+    for (int base = 0; base < nv; base += 512) {
+        const int b = base + tid;
+        const uint32_t k = b < nv ? order_key(sc[b]) : 0u;
+        const bool g = b < nv && k > thr;
+        const bool e = b < nv && k == thr;
+        const unsigned mg = __ballot_sync(0xffffffffu, g);
+        const unsigned me = __ballot_sync(0xffffffffu, e);
+        if (lane == 0) s_cnt[buf][warp] = ((uint32_t) __popc(mg) << 16) | (uint32_t) __popc(me);
+        __syncthreads();
+        int e_cur = eq_seen;
+        int e_before_warp = eq_seen;
+        int s_before = 0;
+        int s_round = 0;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            const uint32_t c = s_cnt[buf][w];
+            const int wg = (int) (c >> 16);
+            const int we = (int) (c & 0xFFFFu);
+            const int rem_w = eq_budget > e_cur ? (eq_budget - e_cur) : 0;
+            const int we_acc = we < rem_w ? we : rem_w;
+            if (w == warp) e_before_warp = e_cur;
+            if (w < warp) s_before += wg + we_acc;
+            e_cur += we;
+            s_round += wg + we_acc;
+        }
+        const int g_in_warp = __popc(mg & lt);
+        const int e_in_warp = __popc(me & lt);
+        const int rem_mine = eq_budget > e_before_warp ? (eq_budget - e_before_warp) : 0;
+        const int e_acc_before = e_in_warp < rem_mine ? e_in_warp : rem_mine;
+        const bool sel = g || (e && (e_before_warp + e_in_warp < eq_budget));
+        if (sel) {
+            int wpos = (written + s_before + g_in_warp + e_acc_before) * idx_block;
+            for (int c = 0; c < idx_block; ++c) out[wpos++] = b * idx_block + c;
+        }
+        eq_seen = e_cur;
+        written += s_round;
+        buf ^= 1;
+        if (written >= top_blocks) break;
+    }
+    if (tid < n_tail) {
+        out[top_blocks * idx_block + tid] = nv * idx_block + tid;
+    }
+    if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
+}
+#else
 __global__ void __launch_bounds__(256)
 q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
                         int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
@@ -1269,6 +1390,7 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     }
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
+#endif
 
 // Sparse GQA KV loaders (FP16 or Q8_0).
 template <bool IS_Q8>
@@ -3548,7 +3670,12 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
     }
 #endif
     if (g_qsa_score_tiled) {
-        q4_qsa_topk_coal_kernel<<<rows, 256, 0, cs(stream)>>>(
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        constexpr int kTopkThreads = 512;
+#else
+        constexpr int kTopkThreads = 256;
+#endif
+        q4_qsa_topk_coal_kernel<<<rows, kTopkThreads, 0, cs(stream)>>>(
             score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
         launched("q4_qsa_topk");
         return;

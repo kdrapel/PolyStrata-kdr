@@ -15,14 +15,16 @@
     "STRATA_QWEN4_PLE_PREFETCH": "1",
     "STRATA_QWEN4_PLE_TRIM": "1",
     "STRATA_POLY_MOE_FUSED": "1",
-    "STRATA_POLY_FOLLOW_EVERY": "64"
+    "STRATA_POLY_FOLLOW_EVERY": "32",
+    "STRATA_WDDM_MARGIN_MIB": "128"
   },
   "args": [
     "--model", "D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
     "--max-context", "131072",
     "--kv", "q8_0",
     "--threads", "8",
-    "--vram-reserve-mib", "1024",
+    "--vram-reserve-mib", "256",
+    "--ram-experts-mib", "-1",
     "--vram-pool",
     "--draft-vocab", "65536",
     "--lookup", "3"
