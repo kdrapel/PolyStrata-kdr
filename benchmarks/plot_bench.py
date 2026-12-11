@@ -92,12 +92,21 @@ STYLES = {
     },
     "Phase I - Round 9 (Full Sweep)": {
         "label": "Round 9: + QSA fdot2 & 4x V-loop (full sweep)",
+        "color": "#10b981",
+        "ls": "--",
+        "marker": "s",
+        "lw": 2.0,
+        "ms": 6.5,
+        "zorder": 11,
+    },
+    "Phase I - Round 10 (2-Run Avg)": {
+        "label": "Round 10: + RDNA4 WMMA fattn_q8 (2-run avg)",
         "color": "#22c55e",
         "ls": "-",
         "marker": "^",
         "lw": 3.0,
         "ms": 8.5,
-        "zorder": 12,
+        "zorder": 13,
     },
 }
 
@@ -136,6 +145,25 @@ def main() -> int:
     r1_data: dict[int, tuple[float, float]] = {}
     r6_data: dict[int, tuple[float, float]] = {}
 
+    # Synthesize 2-run average for Round 10 Full Sweep
+    r10_runs = [r for r in runs if r["phase"].startswith("Phase I - Round 10 Full Sweep (Run ")]
+    if r10_runs:
+        by_len: dict[int, list[tuple[float, float]]] = {}
+        for r in r10_runs:
+            for m in r.get("measurements", []):
+                if m.get("status") != "error":
+                    by_len.setdefault(m["prompt_tokens"], []).append((m["prefill_tok_s"], m["decode_tok_s"]))
+        avg_meas = []
+        for length in sorted(by_len):
+            vals = by_len[length]
+            avg_meas.append({
+                "prompt_tokens": length,
+                "prefill_tok_s": sum(v[0] for v in vals) / len(vals),
+                "decode_tok_s": sum(v[1] for v in vals) / len(vals),
+            })
+        runs = [r for r in runs if not r["phase"].startswith("Phase I - Round 10")]
+        runs.append({"phase": "Phase I - Round 10 (2-Run Avg)", "measurements": avg_meas})
+
     for idx, run in enumerate(runs):
         phase = run["phase"]
         if phase == "Phase I - Round 9":
@@ -171,7 +199,7 @@ def main() -> int:
             pps.append(m["prefill_tok_s"])
             if phase == "Phase I - Round 1":
                 r1_data[k] = (m["prefill_tok_s"], m["decode_tok_s"])
-            elif phase == "Phase I - Round 9 (Full Sweep)":
+            elif phase == "Phase I - Round 10 (2-Run Avg)":
                 r6_data[k] = (m["prefill_tok_s"], m["decode_tok_s"])
 
         ax_tg.plot(xs, tgs, label=st["label"], color=st["color"], linestyle=st["ls"],
@@ -180,7 +208,7 @@ def main() -> int:
                    marker=st["marker"], linewidth=st["lw"], markersize=st["ms"], zorder=st["zorder"])
 
         # Annotate key series cleanly (avoid cluttering overlapping mid-rounds)
-        if phase in ("Phase I - Round 1", "Phase I - Round 2", "Phase I - Round 9 (Full Sweep)"):
+        if phase in ("Phase I - Round 1", "Phase I - Round 2", "Phase I - Round 10 (2-Run Avg)"):
             for x, tg, pp in zip(xs, tgs, pps):
                 dx_tg, dx_pp = 0, 0
                 if phase == "Phase I - Round 1":
@@ -191,7 +219,7 @@ def main() -> int:
                         continue  # skip busy 4k-32k labels for R2, keep 64k & 96k
                     dy_tg = -15 if x == 64 else 10
                     dy_pp = 10
-                else:  # Round 9 Full Sweep
+                else:  # Round 10 (2-Run Avg)
                     dy_tg = 11 if x != 16 else -15
                     dy_pp = 13 if x in (4, 8, 16) else 11
                     if x == 4:
@@ -213,10 +241,10 @@ def main() -> int:
     ax_tg.axhline(60.0, color=muted_col, linestyle="-.", linewidth=1.1, alpha=0.85, zorder=2)
     ax_tg.text(95, 61.2, "60 t/s target", color=muted_col, fontsize=9, style="italic", ha="right")
 
-    # Callout boxes for Round 9 wins
+    # Callout boxes for Round 10 wins
     if 8 in r6_data and 8 in r1_data and 16 in r6_data and 32 in r6_data and 96 in r6_data:
         ax_tg.annotate(
-            f"R9 peak: {r6_data[8][1]:.1f} t/s @ 8k ({r6_data[8][1]/r1_data[8][1]:.2f}x R1)\n"
+            f"R10 avg peak: {r6_data[8][1]:.1f} t/s @ 8k ({r6_data[8][1]/r1_data[8][1]:.2f}x R1)\n"
             f"32k: {r6_data[32][1]:.1f} t/s | 96k: {r6_data[96][1]:.1f} t/s (unlocked!)",
             xy=(32, r6_data[32][1]),
             xytext=(42, 118),
@@ -225,11 +253,11 @@ def main() -> int:
             color="#bbf7d0",
             bbox=dict(boxstyle="round,pad=0.45", facecolor="#14532d", edgecolor="#22c55e", alpha=0.92),
             arrowprops=dict(arrowstyle="->", color="#22c55e", lw=1.6),
-            zorder=13,
+            zorder=14,
         )
         ax_pp.annotate(
-            f"R9 peak: {r6_data[16][0]:.0f} t/s @ 16k ({r6_data[16][0]/r1_data[16][0]:.2f}x R1)\n"
-            f"Flat 1,300+ t/s all the way to 96k ({r6_data[96][0]:.0f} t/s)!",
+            f"R10 avg peak: {r6_data[16][0]:.0f} t/s @ 16k ({r6_data[16][0]/r1_data[16][0]:.2f}x R1)\n"
+            f"4k: {r6_data[4][0]:.0f} t/s | 96k: {r6_data[96][0]:.0f} t/s (flat 1,325+ t/s!)",
             xy=(16, r6_data[16][0]),
             xytext=(34, 1060),
             fontsize=9.0,
@@ -237,7 +265,7 @@ def main() -> int:
             color="#bbf7d0",
             bbox=dict(boxstyle="round,pad=0.45", facecolor="#14532d", edgecolor="#22c55e", alpha=0.92),
             arrowprops=dict(arrowstyle="->", color="#22c55e", lw=1.6),
-            zorder=13,
+            zorder=14,
         )
 
     xticks = sorted(all_x)
@@ -262,7 +290,7 @@ def main() -> int:
     ax_pp.legend(loc="lower center", bbox_to_anchor=(0.48, 0.02), fontsize=7.6, facecolor="#111827", edgecolor=spine_col, framealpha=0.92)
 
     fig.suptitle(
-        "Qwen4-35B-A3B (IQ3_XXS) on RX 9060 XT 16GB (gfx1200) — PolyStrata Phase I Rounds 1–9",
+        "Qwen4-35B-A3B (IQ3_XXS) on RX 9060 XT 16GB (gfx1200) — PolyStrata Phase I Rounds 1–10",
         fontsize=15,
         fontweight="bold",
         color="#f8fafc",

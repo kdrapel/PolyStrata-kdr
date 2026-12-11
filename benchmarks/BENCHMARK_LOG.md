@@ -241,3 +241,47 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | 8k | 8,192 | 1244.7 | +239.2% | 69.79 | +79.3% | 80.3% | 0.1 | 76/93 | `35c2ce5d8e7b8d79` |
 | 16k | 16,384 | 1298.4 | +223.7% | 54.70 | +61.5% | 80.3% | 0.1 | 63/82 | `f22a4643e638d5c9` |
 
+## Phase I - Round 10 Full Sweep (Run 1)
+
+- **Date:** 2026-12-11T19:36:24+01:00
+- **Git commit:** `37fbfb59b14f80b21aaeda59aac003c3921d3721` (`feature/gfx1200-optims`) — [Engine] Round 10: RDNA4 WMMA fattn_q8/f16 + opt-in HIP bit-plane LM head
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=64, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1`
+- **Notes:** Full 4k-96k sweep Run 1 of 2 on clean commit 37fbfb59b (RDNA4 WMMA fattn_q8/f16)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1400.9 | +326.5% | 67.37 | +96.9% | 85.3% | 0.2 | 52/72 | `45f233598e08e777` |
+| 8k | 8,192 | 1461.8 | +298.3% | 101.46 | +160.6% | 82.7% | 0.1 | 108/114 | `2a114da46c944fed` |
+| 16k | 16,384 | 1484.8 | +270.2% | 64.49 | +90.3% | 83.7% | 0.0 | 59/89 | `1bd33ee9b356709a` |
+| 32k | 32,768 | 1433.3 | +226.4% | 86.20 | +173.7% | 81.7% | 0.0 | 70/95 | `a349db565b333142` |
+| 64k | 65,536 | 1336.9 | +172.1% | 58.45 | +49.4% | 79.1% | 0.0 | 48/68 | `fd5e359817e1d866` |
+| 96k | 98,304 | 1358.8 | 72.35 | 70.41 | 128 | 77.5% | 0.0 | 63/87 | `417cf51b7e1349d3` |
+
+## Phase I - Round 10 Full Sweep (Run 2)
+
+- **Date:** 2026-12-11T19:43:04+01:00
+- **Git commit:** `37fbfb59b14f80b21aaeda59aac003c3921d3721` (dirty) (`feature/gfx1200-optims`) — [Engine] Round 10: RDNA4 WMMA fattn_q8/f16 + opt-in HIP bit-plane LM head
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=64, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1`
+- **Notes:** Full 4k-96k sweep Run 2 of 2 on clean commit 37fbfb59b (RDNA4 WMMA fattn_q8/f16)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1250.2 | +280.6% | 68.68 | +100.7% | 85.2% | 0.2 | 58/77 | `31510a225e6807a2` |
+| 8k | 8,192 | 1362.8 | +271.3% | 82.66 | +112.3% | 83.4% | 0.1 | 77/92 | `7104f143fea7bc12` |
+| 16k | 16,384 | 1384.9 | +245.3% | 61.44 | +81.3% | 83.9% | 0.0 | 51/76 | `641be0ba16718cd5` |
+| 32k | 32,768 | 1316.3 | +199.8% | 61.89 | +96.5% | 82.7% | 0.0 | 56/82 | `1f7c5d0e0fefb3c6` |
+| 64k | 65,536 | 1326.9 | +170.1% | 84.79 | +116.7% | 77.2% | 0.0 | 108/110 | `5ed5f02aa7ee259b` |
+| 96k | 98,304 | 1343.2 | 73.19 | 52.48 | 128 | 77.6% | 0.0 | 59/98 | `27396b0a86055acb` |
+
