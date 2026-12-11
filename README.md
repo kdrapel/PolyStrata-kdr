@@ -32,14 +32,66 @@ Measured on **AMD Radeon RX 9060 XT 16 GB (`gfx1200`)** with **Qwen4-35B-A3B-GSQ
 - **Opt-in HIP Wave32 0-ULP Bit-Plane LM Head (`phase1-round10`):** Ported [engine/src/poly/qwen4_lm_head_sm120.cu](engine/src/poly/qwen4_lm_head_sm120.cu) + [engine/src/poly/qwen4_lm_head_sm120_test.cu](engine/src/poly/qwen4_lm_head_sm120_test.cu) to HIP (`STRATA_POLY_LM_HEAD_SM120=1`, **1.43×–3.19×** faster on Q6_K `[248320 × 2048]`, all 8/8 0-ULP parity suites passing; kept OFF by default on 16 GB cards to preserve MoE VRAM slots).
 - **VRAM Pool & Runtime Profile (`phase1-round11`):** [qwen4-gfx1200.json](qwen4-gfx1200.json) enables `--vram-pool`, `--vram-reserve-mib 256`, `--ram-experts-mib -1`, `STRATA_WDDM_MARGIN_MIB=128`, `STRATA_POLY_MOE_FUSED=1`, `STRATA_POLY_FULL_GRAPH=1`, `STRATA_QWEN4_PLE_PREFETCH=1`, `STRATA_QWEN4_PLE_TRIM=1`, and `STRATA_POLY_FOLLOW_EVERY=32`, fitting **~9,860 / 10,496** routed experts in VRAM (`90–96%` runtime hits) and eliminating disk faults on cold experts.
 
-### Build & Benchmark on Windows ROCm
+## Quick Start (Reproduce on Windows ROCm)
+
+### 1. Build `strata-poly.exe` for `gfx1200`
+
+Requires Visual Studio 2022 Build Tools (`vcvars64.bat`), Ninja, CMake, and a Windows ROCm/HIP build (default path in [build-rocm.ps1](build-rocm.ps1): `D:\AMD\ROCM\build`, override with `-RocmRoot`).
 
 ```powershell
-# Build strata-poly.exe for gfx1200 against your local ROCm stack
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build-rocm.ps1 -Targets strata-poly
+```
 
-# Run a 4k-96k benchmark sweep and update the evolution chart
+### 2. Configure paths & start the server
+
+Update the local paths (`exe`, `cwd`, `lib_dirs`, `model`, `tokenizer`) in [qwen4-gfx1200.json](qwen4-gfx1200.json), then launch:
+
+```bat
+run-qwen4-strata-poly.bat
+```
+
+This starts the local OpenAI/Anthropic-compatible API + Monitor at `http://127.0.0.1:9090` using `terminal\strata.py serve --profile qwen4-gfx1200.json`.
+
+### 3. Profile Parameters Explained ([qwen4-gfx1200.json](qwen4-gfx1200.json))
+
+**Engine CLI `args`:**
+
+| Argument | Value | Purpose |
+| --- | --- | --- |
+| `--model` | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | Path to shard 1 of the 2-shard GGUF (shard 2 holds the 26.8 GB PLE table). |
+| `--max-context` | `131072` | Allocates KV cache up to 128k tokens (`q8_0` KV = 544 B/row across 10 attention layers). |
+| `--kv` | `q8_0` | Quantized Q8_0 KV cache (lossless quality, enables RDNA4 WMMA `fattn_q8`). |
+| `--threads` | `8` | CPU worker threads for cold MoE experts & routing. |
+| `--vram-pool` | *(flag)* | Enables the unified VRAM pool allocator so 96k–128k fits without OOM. |
+| `--vram-reserve-mib` | `256` | Keeps a 256 MiB headroom margin instead of the default 1,024 MiB, fitting ~1,100+ extra routed experts in VRAM. |
+| `--ram-experts-mib` | `-1` | Pins/maps all remaining cold experts (~700 MiB) in system RAM so decode never faults from disk/file cache. |
+| `--draft-vocab` | `65536` | Caps the self-draft vocabulary head to the top 65,536 tokens (faster drafting, zero extra VRAM). |
+| `--lookup` | `3` | Enables 3-gram prompt/context lookup speculative drafting (100% lossless, verified by target model). |
+
+**Environment variables (`env`):**
+
+| Variable | Value | Purpose |
+| --- | --- | --- |
+| `STRATA_QWEN4_BELL` | `1` | Enables Qwen4 BELL self-speculative drafting (lossless target verification). |
+| `STRATA_POLY_BELL_MULTI` | `1` | Multi-token BELL speculative verification. |
+| `STRATA_POLY_FULL_GRAPH` | `1` | Captures and replays full decode steps as HIP Graphs (cuts CPU launch overhead). |
+| `STRATA_QWEN4_PLE_PREFETCH` | `1` | Asynchronously prefetches PLE n-gram table rows on a side stream (`n >= 1`). |
+| `STRATA_QWEN4_PLE_TRIM` | `1` | Trims unused PLE staging overhead. |
+| `STRATA_POLY_MOE_FUSED` | `1` | Uses the 2-launch fused MoE grouped decode kernel (0-ULP exact). |
+| `STRATA_POLY_FOLLOW_EVERY` | `32` | Rebalances hot decoded MoE experts into VRAM every 32 tokens (keeps 90–96% VRAM hit rate at 64k–96k). |
+| `STRATA_WDDM_MARGIN_MIB` | `128` | Lowers the Windows WDDM safety margin from 1,024 MiB to 128 MiB so ~9,860 / 10,496 experts stay resident on a 16 GB card. |
+
+*Optional / hardware-dependent toggles:*
+- `STRATA_POLY_LM_HEAD_SM120=1`: Enables the HIP wave32 0-ULP 4-bit bit-plane LM head (`1.43×–3.19×` faster on Q6_K, uses `277.6 MiB` VRAM). **Recommended on 24–32 GB AMD cards**; leave OFF on 16 GB cards so those 278 MiB stay allocated to MoE experts.
+- `STRATA_FATTN=0` / `STRATA_POLY_GDN_PROMPT=0`: Opt-out switches for the RDNA 4 WMMA Flash Attention and GDN prompt kernels (both auto-ON on `gfx12`).
+
+### 4. Run Benchmarks & Regenerate the Chart
+
+```powershell
+# Run a 4k-96k sweep using qwen4-gfx1200.json
 python benchmarks/run_bench.py --phase "Phase I - Custom" --lengths 4096 8192 16384 32768 65536 98304
+
+# Regenerate benchmarks/bench_phase1_evolution.png
 python benchmarks/plot_bench.py
 ```
 
