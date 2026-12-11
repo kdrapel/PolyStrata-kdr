@@ -8,6 +8,7 @@
 #include "draft_head_q4.hpp"
 #include "poly_pdl.hpp"
 
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -270,6 +271,66 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __re
 __global__ void add_const_f32_kernel(float* __restrict__ dst, size_t n, float add) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += add;
+}
+
+__device__ __forceinline__ uint16_t df2_float_to_bf16_portable(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    uint32_t r = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) ((u + r) >> 16);
+}
+
+__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n, float add) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        __half h;
+        memcpy(&h, &src[i], 2);
+        dst[i] = __half2float(h) + add;
+    }
+}
+
+__global__ void f16_to_bf16_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        __half h;
+        memcpy(&h, &src[i], 2);
+        dst[i] = df2_float_to_bf16_portable(__half2float(h));
+    }
+}
+
+// GGML Q8_0 (34 bytes per 32-element block: fp16 scale + int8 qs[32]) -> tiled Q8_0 (lossless).
+__global__ void ggml_q8_to_q8_tile_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ qs,
+                                          __half* __restrict__ dpl, int n_in, int64_t n_blocks) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const int nb = n_in / 32;
+    const int64_t row = b / nb;
+    const int blk = (int) (b % nb);
+    const int64_t g = row / 8;
+    const int r = (int) (row % 8), st = blk / 16, bi = blk % 16;
+
+    const uint8_t* sb = src + b * 34;
+    const uint16_t d_bits = (uint16_t) sb[0] | ((uint16_t) sb[1] << 8);
+    __half dh;
+    memcpy(&dh, &d_bits, 2);
+    dpl[g * 8 * nb + (int64_t) st * 128 + r * 16 + bi] = dh;
+    int8_t* o = qs + g * 8 * n_in + (int64_t) st * 4096 + r * 512 + bi * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) o[i] = static_cast<int8_t>(sb[2 + i]);
+}
+
+// GGML Q8_0 (34 bytes per 32-element block) -> BF16 row-major.
+__global__ void ggml_q8_to_bf16_kernel(const uint8_t* __restrict__ src, uint16_t* __restrict__ dst, int64_t n_blocks) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const uint8_t* sb = src + b * 34;
+    const uint16_t d_bits = (uint16_t) sb[0] | ((uint16_t) sb[1] << 8);
+    __half dh;
+    memcpy(&dh, &d_bits, 2);
+    const float d = __half2float(dh);
+    uint16_t* o = dst + b * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) o[i] = df2_float_to_bf16_portable(d * (float) static_cast<int8_t>(sb[2 + i]));
 }
 
 // BF16 row-major [n_out, n_in] -> tiled Q8_0 (qs plane [n_out * n_in], dpl [n_out * n_in / 32]).
@@ -3537,87 +3598,158 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     namespace fs = std::filesystem;
     std::string cfg_path, st_path;
     std::error_code ec;
-    if (fs::is_directory(path, ec)) {
-        cfg_path = (fs::path(path) / "config.json").string();
-        st_path = (fs::path(path) / "model.safetensors").string();
-    } else {
-        st_path = path;
-        cfg_path = (fs::path(path).parent_path() / "config.json").string();
-    }
-
-    // 1. Parse config.json
-    std::string cfg_text;
-    {
-        std::ifstream f(cfg_path, std::ios::binary);
-        if (!f) {
-            err = "dflash2_poly: cannot open " + cfg_path;
-            return false;
-        }
-        cfg_text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    }
-    JsonVal jcfg;
-    std::string jerr;
-    if (!JsonParser(cfg_text).parse(jcfg, jerr) || jcfg.type != JsonVal::kObj) {
-        err = "dflash2_poly: malformed " + cfg_path + " (" + jerr + ")";
-        return false;
-    }
+    const bool is_dir = fs::is_directory(path, ec);
+    const bool is_gguf =
+        !is_dir && path.size() >= 5 &&
+        (path.compare(path.size() - 5, 5, ".gguf") == 0 || path.compare(path.size() - 5, 5, ".GGUF") == 0);
 
     Config& C = impl_->cfg;
     C = Config{};
-    auto get_i = [&](const JsonVal& obj, const char* k, int def) -> int {
-        const JsonVal* v = obj.get(k);
-        return (v && v->type == JsonVal::kNum) ? (int) v->i64 : def;
-    };
-    auto get_i64 = [&](const JsonVal& obj, const char* k, int64_t def) -> int64_t {
-        const JsonVal* v = obj.get(k);
-        return (v && v->type == JsonVal::kNum) ? v->i64 : def;
-    };
-    auto get_f = [&](const JsonVal& obj, const char* k, float def) -> float {
-        const JsonVal* v = obj.get(k);
-        return (v && v->type == JsonVal::kNum) ? (float) v->num : def;
-    };
-    auto get_b = [&](const JsonVal& obj, const char* k, bool def) -> bool {
-        const JsonVal* v = obj.get(k);
-        return (v && v->type == JsonVal::kBool) ? v->b : def;
-    };
 
-    C.hidden_size = get_i(jcfg, "hidden_size", 0);
-    C.num_layers = get_i(jcfg, "num_hidden_layers", 0);
-    C.num_heads = get_i(jcfg, "num_attention_heads", 0);
-    C.num_kv_heads = get_i(jcfg, "num_key_value_heads", 0);
-    C.head_dim = get_i(jcfg, "head_dim", 128);
-    C.intermediate_size = get_i(jcfg, "intermediate_size", 0);
-    C.vocab_size = get_i64(jcfg, "draft_vocab_size", get_i64(jcfg, "vocab_size", 0));
-    C.block_size = get_i(jcfg, "block_size", 8);
-    C.sliding_window = get_i(jcfg, "sliding_window", 2048);
-    C.use_sliding_window = get_b(jcfg, "use_sliding_window", true);
-    C.is_causal = get_b(jcfg, "is_causal", true);
-    C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
-    C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
-    C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
-    if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
-    if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
+    std::unique_ptr<strata::GgufFile> gguf;
+    SafeTensorsFile st;
 
-    const JsonVal* dc = jcfg.get("dflash_config");
-    if (!dc || dc->type != JsonVal::kObj) {
-        err = "dflash2_poly: config.json missing dflash_config object";
-        return false;
-    }
-    C.block_size = get_i(*dc, "block_size", C.block_size);
-    C.mask_token_id = get_i(*dc, "mask_token_id", -1);
-    C.conv_kernel_size = get_i(*dc, "conv_kernel_size", 2);
-    C.conv_group_size = get_i(*dc, "conv_group_size", 16);
-    C.selector_rank = get_i(*dc, "selector_rank", 256);
-    C.selector_top_k = get_i(*dc, "selector_top_k", 16);
-    C.output_multiplier = get_f(*dc, "output_multiplier", 1.0f);
-    C.logit_softcap = get_f(*dc, "final_logit_softcapping", 0.0f);
-    if (const JsonVal* tl = dc->get("target_layer_ids"); tl && tl->type == JsonVal::kArr) {
-        for (const auto& x : tl->arr) {
-            if (x.type != JsonVal::kNum) {
-                err = "dflash2_poly: non-numeric entry in target_layer_ids";
+    if (is_gguf) {
+        cfg_path = path;
+        st_path = path;
+        try {
+            gguf = std::make_unique<strata::GgufFile>(path);
+        } catch (const std::exception& ex) {
+            err = std::string("dflash2_poly: failed to open GGUF ") + path + ": " + ex.what();
+            return false;
+        }
+        auto g_i = [&](const char* k, int def) -> int {
+            const auto* mv = gguf->get(k);
+            return (mv && mv->is_num()) ? (int) std::llround(mv->num()) : def;
+        };
+        auto g_f = [&](const char* k, float def) -> float {
+            const auto* mv = gguf->get(k);
+            return (mv && mv->is_num()) ? (float) mv->num() : def;
+        };
+        auto g_b = [&](const char* k, bool def) -> bool {
+            const auto* mv = gguf->get(k);
+            return (mv && mv->is_num()) ? (mv->u != 0) : def;
+        };
+        C.hidden_size = g_i("dflash.embedding_length", 0);
+        C.num_layers = g_i("dflash.block_count", 0);
+        C.num_heads = g_i("dflash.attention.head_count", 0);
+        C.num_kv_heads = g_i("dflash.attention.head_count_kv", 0);
+        C.head_dim = g_i("dflash.attention.key_length", 128);
+        C.intermediate_size = g_i("dflash.feed_forward_length", 0);
+        C.block_size = g_i("dflash.block_size", 8);
+        C.sliding_window = g_i("dflash.attention.sliding_window", 2048);
+        C.use_sliding_window = C.sliding_window > 0;
+        if (const auto* swp = gguf->get("dflash.attention.sliding_window_pattern");
+            swp && swp->type == strata::MetaType::ARRAY && !swp->items.empty()) {
+            bool any_sw = false;
+            for (const auto& it : swp->items)
+                if (it.u != 0) any_sw = true;
+            C.use_sliding_window = any_sw;
+        }
+        C.is_causal = g_b("dflash.attention.causal", true);
+        C.use_gemma_norm = false;
+        C.rms_norm_eps = g_f("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+        C.rope_theta = g_f("dflash.rope.freq_base", 10000000.0f);
+        C.conv_kernel_size = g_i("dflash.conv_kernel_size", 2);
+        C.conv_group_size = g_i("dflash.conv_group_size", 16);
+        C.selector_rank = g_i("dflash.selector_rank", 256);
+        C.selector_top_k = g_i("dflash.selector_top_k", 16);
+        C.output_multiplier = g_f("dflash.logit_scale", 1.0f);
+        C.logit_softcap = g_f("dflash.final_logit_softcapping", 0.0f);
+        if (const auto* tl = gguf->get("dflash.target_layers");
+            tl && tl->type == strata::MetaType::ARRAY) {
+            for (const auto& it : tl->items) C.tap_layers.push_back((int) std::llround(it.num()));
+        }
+        if (const auto* pred_t = gguf->find("selector_predecessor.weight"); pred_t && pred_t->shape.size() >= 2) {
+            C.vocab_size = (int64_t) pred_t->shape[1];
+        } else if (const auto* toks = gguf->get("tokenizer.ggml.tokens");
+                   toks && toks->type == strata::MetaType::ARRAY) {
+            C.vocab_size = (int64_t) toks->count;
+        }
+        C.mask_token_id = g_i("dflash.mask_token_id",
+                              g_i("tokenizer.ggml.mask_token_id",
+                                  g_i("tokenizer.ggml.padding_token_id", -1)));
+    } else {
+        if (is_dir) {
+            cfg_path = (fs::path(path) / "config.json").string();
+            st_path = (fs::path(path) / "model.safetensors").string();
+        } else {
+            st_path = path;
+            cfg_path = (fs::path(path).parent_path() / "config.json").string();
+        }
+
+        // 1. Parse config.json
+        std::string cfg_text;
+        {
+            std::ifstream f(cfg_path, std::ios::binary);
+            if (!f) {
+                err = "dflash2_poly: cannot open " + cfg_path;
                 return false;
             }
-            C.tap_layers.push_back((int) x.i64);
+            cfg_text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        JsonVal jcfg;
+        std::string jerr;
+        if (!JsonParser(cfg_text).parse(jcfg, jerr) || jcfg.type != JsonVal::kObj) {
+            err = "dflash2_poly: malformed " + cfg_path + " (" + jerr + ")";
+            return false;
+        }
+
+        auto get_i = [&](const JsonVal& obj, const char* k, int def) -> int {
+            const JsonVal* v = obj.get(k);
+            return (v && v->type == JsonVal::kNum) ? (int) v->i64 : def;
+        };
+        auto get_i64 = [&](const JsonVal& obj, const char* k, int64_t def) -> int64_t {
+            const JsonVal* v = obj.get(k);
+            return (v && v->type == JsonVal::kNum) ? v->i64 : def;
+        };
+        auto get_f = [&](const JsonVal& obj, const char* k, float def) -> float {
+            const JsonVal* v = obj.get(k);
+            return (v && v->type == JsonVal::kNum) ? (float) v->num : def;
+        };
+        auto get_b = [&](const JsonVal& obj, const char* k, bool def) -> bool {
+            const JsonVal* v = obj.get(k);
+            return (v && v->type == JsonVal::kBool) ? v->b : def;
+        };
+
+        C.hidden_size = get_i(jcfg, "hidden_size", 0);
+        C.num_layers = get_i(jcfg, "num_hidden_layers", 0);
+        C.num_heads = get_i(jcfg, "num_attention_heads", 0);
+        C.num_kv_heads = get_i(jcfg, "num_key_value_heads", 0);
+        C.head_dim = get_i(jcfg, "head_dim", 128);
+        C.intermediate_size = get_i(jcfg, "intermediate_size", 0);
+        C.vocab_size = get_i64(jcfg, "draft_vocab_size", get_i64(jcfg, "vocab_size", 0));
+        C.block_size = get_i(jcfg, "block_size", 8);
+        C.sliding_window = get_i(jcfg, "sliding_window", 2048);
+        C.use_sliding_window = get_b(jcfg, "use_sliding_window", true);
+        C.is_causal = get_b(jcfg, "is_causal", true);
+        C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
+        C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
+        C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
+        if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
+        if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
+
+        const JsonVal* dc = jcfg.get("dflash_config");
+        if (!dc || dc->type != JsonVal::kObj) {
+            err = "dflash2_poly: config.json missing dflash_config object";
+            return false;
+        }
+        C.block_size = get_i(*dc, "block_size", C.block_size);
+        C.mask_token_id = get_i(*dc, "mask_token_id", -1);
+        C.conv_kernel_size = get_i(*dc, "conv_kernel_size", 2);
+        C.conv_group_size = get_i(*dc, "conv_group_size", 16);
+        C.selector_rank = get_i(*dc, "selector_rank", 256);
+        C.selector_top_k = get_i(*dc, "selector_top_k", 16);
+        C.output_multiplier = get_f(*dc, "output_multiplier", 1.0f);
+        C.logit_softcap = get_f(*dc, "final_logit_softcapping", 0.0f);
+        if (const JsonVal* tl = dc->get("target_layer_ids"); tl && tl->type == JsonVal::kArr) {
+            for (const auto& x : tl->arr) {
+                if (x.type != JsonVal::kNum) {
+                    err = "dflash2_poly: non-numeric entry in target_layer_ids";
+                    return false;
+                }
+                C.tap_layers.push_back((int) x.i64);
+            }
         }
     }
 
@@ -3665,9 +3797,43 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     if (const char* e = std::getenv("STRATA_POLY_DF2_CB_Q4"); e && *e) impl_->cb_q4 = (e[0] == '1');
     impl_->head_q4 = opts.head_q4;
 
-    // 3. Open model.safetensors & validate all tensor names/shapes
-    SafeTensorsFile st;
-    if (!st.open(st_path, err)) return false;
+    // 3. Open model.safetensors (when not GGUF) & validate all tensor names/shapes
+    if (!is_gguf) {
+        if (!st.open(st_path, err)) return false;
+    }
+
+    auto gguf_name_for = [](const std::string& name) -> std::string {
+        if (name == "fc.weight") return "fc.weight";
+        if (name == "hidden_norm.weight") return "enc.output_norm.weight";
+        if (name == "norm.weight") return "output_norm.weight";
+        if (name == "candidate_selector.hidden_projection.weight") return "selector_hidden.weight";
+        if (name == "candidate_selector.predecessor_codebook") return "selector_predecessor.weight";
+        if (name == "candidate_selector.successor_codebook") return "selector_successor.weight";
+        if (name.rfind("layers.", 0) == 0) {
+            const size_t dot = name.find('.', 7);
+            if (dot != std::string::npos) {
+                const std::string idx = name.substr(7, dot - 7);
+                const std::string sub = name.substr(dot + 1);
+                const std::string p = "blk." + idx + ".";
+                if (sub == "input_layernorm.weight") return p + "attn_norm.weight";
+                if (sub == "post_attention_layernorm.weight") return p + "ffn_norm.weight";
+                if (sub == "self_attn.q_norm.weight") return p + "attn_q_norm.weight";
+                if (sub == "self_attn.k_norm.weight") return p + "attn_k_norm.weight";
+                if (sub == "attention_conv.base_kernel") return p + "attn_conv_base";
+                if (sub == "mlp_conv.base_kernel") return p + "ffn_conv_base";
+                if (sub == "attention_conv.kernel_projection.weight") return p + "attn_conv_proj.weight";
+                if (sub == "mlp_conv.kernel_projection.weight") return p + "ffn_conv_proj.weight";
+                if (sub == "self_attn.q_proj.weight") return p + "attn_q.weight";
+                if (sub == "self_attn.k_proj.weight") return p + "attn_k.weight";
+                if (sub == "self_attn.v_proj.weight") return p + "attn_v.weight";
+                if (sub == "self_attn.o_proj.weight") return p + "attn_output.weight";
+                if (sub == "mlp.gate_proj.weight") return p + "ffn_gate.weight";
+                if (sub == "mlp.up_proj.weight") return p + "ffn_up.weight";
+                if (sub == "mlp.down_proj.weight") return p + "ffn_down.weight";
+            }
+        }
+        return name;
+    };
 
     const int N = C.hidden_size;
     const int I = C.intermediate_size;
@@ -3679,6 +3845,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     struct PlanItem {
         std::string name;
+        std::string gguf_name;
         enum Kind { kMat, kNormF32, kBaseF32, kCodebook } kind;
         int64_t rows = 0, cols = 0;
         size_t dst_off = 0, dst_bytes = 0;
@@ -3690,22 +3857,56 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     auto add_item = [&](const std::string& name, PlanItem::Kind kind, int64_t rows, int64_t cols,
                         bool gemma_add1 = false) -> bool {
-        const SafeTensorsFile::Entry* e = st.find(name);
-        if (!e) {
-            err = "dflash2_poly: missing tensor '" + name + "' in " + st_path;
-            return false;
+        std::string gname;
+        if (is_gguf) {
+            gname = gguf_name_for(name);
+            const strata::TensorInfo* gt = gguf->find(gname);
+            if (!gt) {
+                err = "dflash2_poly: missing GGUF tensor '" + gname + "' (for '" + name + "') in " + st_path;
+                return false;
+            }
+            if (gt->type != 0 && gt->type != 1 && gt->type != 8 && gt->type != 30) {
+                err = "dflash2_poly: GGUF tensor '" + gname + "' has unsupported type " + std::string(gt->type_name());
+                return false;
+            }
+            if ((int64_t) gt->elements() != rows * cols) {
+                err = "dflash2_poly: GGUF tensor '" + gname + "' element count mismatch (got " +
+                      std::to_string(gt->elements()) + ", expected " + std::to_string(rows * cols) + ")";
+                return false;
+            }
+            const auto gguf_nbytes = [](uint32_t t, uint64_t n) -> size_t {
+                if (t == 0) return (size_t) (n * 4u);
+                if (t == 1 || t == 30) return (size_t) (n * 2u);
+                if (t == 8) return (size_t) ((n / 32u) * 34u);
+                return 0;
+            };
+            const size_t src_b = gguf_nbytes(gt->type, gt->elements());
+            if (src_b == 0) {
+                err = "dflash2_poly: unknown GGUF block geometry for '" + gname + "'";
+                return false;
+            }
+            max_src_bytes = std::max(max_src_bytes, src_b);
+            if (gt->type == 8 || gt->type == 1) {
+                max_src_bytes = std::max(max_src_bytes, (size_t) (rows * cols) * 2u);
+            }
+        } else {
+            const SafeTensorsFile::Entry* e = st.find(name);
+            if (!e) {
+                err = "dflash2_poly: missing tensor '" + name + "' in " + st_path;
+                return false;
+            }
+            if (e->dtype != "BF16" && e->dtype != "F32") {
+                err = "dflash2_poly: tensor '" + name + "' has unsupported dtype " + e->dtype;
+                return false;
+            }
+            if (e->elements() != rows * cols) {
+                err = "dflash2_poly: tensor '" + name + "' element count mismatch (got " + std::to_string(e->elements()) +
+                      ", expected " + std::to_string(rows * cols) + ")";
+                return false;
+            }
+            const size_t src_b = (size_t) (e->end - e->begin);
+            max_src_bytes = std::max(max_src_bytes, src_b);
         }
-        if (e->dtype != "BF16" && e->dtype != "F32") {
-            err = "dflash2_poly: tensor '" + name + "' has unsupported dtype " + e->dtype;
-            return false;
-        }
-        if (e->elements() != rows * cols) {
-            err = "dflash2_poly: tensor '" + name + "' element count mismatch (got " + std::to_string(e->elements()) +
-                  ", expected " + std::to_string(rows * cols) + ")";
-            return false;
-        }
-        const size_t src_b = (size_t) (e->end - e->begin);
-        max_src_bytes = std::max(max_src_bytes, src_b);
 
         size_t dst_b = 0;
         if (kind == PlanItem::kMat) {
@@ -3718,7 +3919,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
             dst_b = impl_->cb_q4 ? ((size_t) rows * (size_t) (cols / 32) * 18u) : ((size_t) rows * (size_t) cols * 2u);
         }
         blob_bytes = align256(blob_bytes);
-        plan.push_back(PlanItem{name, kind, rows, cols, blob_bytes, dst_b, gemma_add1});
+        plan.push_back(PlanItem{name, gname, kind, rows, cols, blob_bytes, dst_b, gemma_add1});
         blob_bytes += dst_b;
         return true;
     };
@@ -3822,27 +4023,78 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         }
     } tmp_guard{tmp_dev};
 
-    std::ifstream sf(st_path, std::ios::binary);
-    if (!sf) {
-        err = "dflash2_poly: cannot reopen " + st_path;
-        impl_->release_all();
-        return false;
+    std::ifstream sf;
+    if (!is_gguf) {
+        sf.open(st_path, std::ios::binary);
+        if (!sf) {
+            err = "dflash2_poly: cannot reopen " + st_path;
+            impl_->release_all();
+            return false;
+        }
     }
+    uint8_t* tmp_bf16 = nullptr;
+    struct TmpBf16Guard {
+        uint8_t* p = nullptr;
+        ~TmpBf16Guard() {
+            if (p) cudaFree(p);
+        }
+    } tmp_bf16_guard;
+
     std::vector<uint8_t> hbuf;
     std::unordered_map<std::string, size_t> slot_off;
     for (const PlanItem& item : plan) {
-        const SafeTensorsFile::Entry* e = st.find(item.name);
-        if (!st.read_into(sf, *e, hbuf, err)) {
-            impl_->release_all();
-            return false;
+        const uint8_t* src_ptr = nullptr;
+        size_t src_bytes = 0;
+        uint32_t src_type = 30;   // 0=F32, 1=F16, 8=Q8_0, 30=BF16
+        if (is_gguf) {
+            const strata::TensorInfo* gt = gguf->find(item.gguf_name);
+            src_ptr = gguf->tensor_data(*gt);
+            src_type = gt->type;
+            if (src_type == 0) src_bytes = (size_t) (gt->elements() * 4u);
+            else if (src_type == 1 || src_type == 30) src_bytes = (size_t) (gt->elements() * 2u);
+            else src_bytes = (size_t) ((gt->elements() / 32u) * 34u);
+        } else {
+            const SafeTensorsFile::Entry* e = st.find(item.name);
+            if (!st.read_into(sf, *e, hbuf, err)) {
+                impl_->release_all();
+                return false;
+            }
+            src_ptr = hbuf.data();
+            src_bytes = hbuf.size();
+            src_type = (e->dtype == "F32") ? 0u : 30u;
         }
         const int64_t nel = item.rows * item.cols;
         uint8_t* dst = impl_->blob + item.dst_off;
         slot_off[item.name] = item.dst_off;
 
+        auto ensure_bf16_dev = [&](const uint16_t*& out_bf16) -> bool {
+            if (src_type == 30) {
+                if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                out_bf16 = reinterpret_cast<const uint16_t*>(tmp_dev);
+                return true;
+            }
+            if (!tmp_bf16) {
+                if (cudaMalloc((void**) &tmp_bf16, max_src_bytes) != cudaSuccess) return false;
+                tmp_bf16_guard.p = tmp_bf16;
+            }
+            if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (src_type == 8) {
+                const int64_t nblk = nel / 32;
+                ggml_q8_to_bf16_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
+                    tmp_dev, reinterpret_cast<uint16_t*>(tmp_bf16), nblk);
+            } else if (src_type == 1) {
+                f16_to_bf16_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(
+                    reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<uint16_t*>(tmp_bf16), (size_t) nel);
+            } else {
+                return false;
+            }
+            out_bf16 = reinterpret_cast<const uint16_t*>(tmp_bf16);
+            return true;
+        };
+
         if (item.kind == PlanItem::kNormF32 || item.kind == PlanItem::kBaseF32) {
-            if (e->dtype == "F32") {
-                if (cudaMemcpy(dst, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (src_type == 0) {
+                if (cudaMemcpy(dst, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "dflash2_poly: upload failed for " + item.name;
                     impl_->release_all();
                     return false;
@@ -3851,65 +4103,121 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
                     add_const_f32_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(reinterpret_cast<float*>(dst),
                                                                                   (size_t) nel, 1.0f);
                 }
-            } else {
-                if (cudaMemcpy(tmp_dev, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            } else if (src_type == 30 || src_type == 1) {
+                if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "dflash2_poly: upload failed for " + item.name;
                     impl_->release_all();
                     return false;
                 }
-                bf16_to_f32_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(
-                    reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<float*>(dst), (size_t) nel,
-                    item.gemma_add1 ? 1.0f : 0.0f);
-            }
-        } else if (item.kind == PlanItem::kCodebook) {
-            if (e->dtype != "BF16") {
-                err = "dflash2_poly: codebook '" + item.name + "' must be BF16";
+                if (src_type == 30) {
+                    bf16_to_f32_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(
+                        reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<float*>(dst), (size_t) nel,
+                        item.gemma_add1 ? 1.0f : 0.0f);
+                } else {
+                    f16_to_f32_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(
+                        reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<float*>(dst), (size_t) nel,
+                        item.gemma_add1 ? 1.0f : 0.0f);
+                }
+            } else {
+                err = "dflash2_poly: unsupported norm/base dtype for " + item.name;
                 impl_->release_all();
                 return false;
             }
+        } else if (item.kind == PlanItem::kCodebook) {
             if (!impl_->cb_q4) {
-                if (cudaMemcpy(dst, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "dflash2_poly: upload failed for " + item.name;
+                if (src_type == 30) {
+                    if (cudaMemcpy(dst, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dflash2_poly: upload failed for " + item.name;
+                        impl_->release_all();
+                        return false;
+                    }
+                } else if (src_type == 8) {
+                    if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dflash2_poly: upload failed for " + item.name;
+                        impl_->release_all();
+                        return false;
+                    }
+                    const int64_t nblk = nel / 32;
+                    ggml_q8_to_bf16_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
+                        tmp_dev, reinterpret_cast<uint16_t*>(dst), nblk);
+                } else if (src_type == 1) {
+                    if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dflash2_poly: upload failed for " + item.name;
+                        impl_->release_all();
+                        return false;
+                    }
+                    f16_to_bf16_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(
+                        reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<uint16_t*>(dst), (size_t) nel);
+                } else {
+                    err = "dflash2_poly: codebook '" + item.name + "' has unsupported dtype";
                     impl_->release_all();
                     return false;
                 }
             } else {
-                if (cudaMemcpy(tmp_dev, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                const uint16_t* bf16_src = nullptr;
+                if (!ensure_bf16_dev(bf16_src)) {
+                    err = "dflash2_poly: upload/convert failed for codebook " + item.name;
+                    impl_->release_all();
+                    return false;
+                }
+                const int64_t nblk = nel / 32;
+                bf16_to_q4_rows_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(bf16_src, dst, nblk);
+            }
+        } else {   // kMat
+            if (src_type == 8 && wq == WeightQuant::kQ8_0) {
+                if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "dflash2_poly: upload failed for " + item.name;
                     impl_->release_all();
                     return false;
                 }
                 const int64_t nblk = nel / 32;
-                bf16_to_q4_rows_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
-                    reinterpret_cast<const uint16_t*>(tmp_dev), dst, nblk);
-            }
-        } else {   // kMat
-            if (e->dtype != "BF16") {
-                err = "dflash2_poly: matrix '" + item.name + "' must be BF16";
-                impl_->release_all();
-                return false;
-            }
-            if (wq == WeightQuant::kBF16) {
-                if (cudaMemcpy(dst, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "dflash2_poly: upload failed for " + item.name;
+                ggml_q8_to_q8_tile_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
+                    tmp_dev, reinterpret_cast<int8_t*>(dst), reinterpret_cast<__half*>(dst + (size_t) nel),
+                    (int) item.cols, nblk);
+            } else if (wq == WeightQuant::kBF16) {
+                if (src_type == 30) {
+                    if (cudaMemcpy(dst, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dflash2_poly: upload failed for " + item.name;
+                        impl_->release_all();
+                        return false;
+                    }
+                } else if (src_type == 8) {
+                    if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dflash2_poly: upload failed for " + item.name;
+                        impl_->release_all();
+                        return false;
+                    }
+                    const int64_t nblk = nel / 32;
+                    ggml_q8_to_bf16_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
+                        tmp_dev, reinterpret_cast<uint16_t*>(dst), nblk);
+                } else if (src_type == 1) {
+                    if (cudaMemcpy(tmp_dev, src_ptr, src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dflash2_poly: upload failed for " + item.name;
+                        impl_->release_all();
+                        return false;
+                    }
+                    f16_to_bf16_kernel<<<(unsigned) ((nel + 255) / 256), 256>>>(
+                        reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<uint16_t*>(dst), (size_t) nel);
+                } else {
+                    err = "dflash2_poly: matrix '" + item.name + "' has unsupported dtype";
                     impl_->release_all();
                     return false;
                 }
             } else {
-                if (cudaMemcpy(tmp_dev, hbuf.data(), hbuf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "dflash2_poly: upload failed for " + item.name;
+                const uint16_t* bf16_src = nullptr;
+                if (!ensure_bf16_dev(bf16_src)) {
+                    err = "dflash2_poly: upload/convert failed for " + item.name;
                     impl_->release_all();
                     return false;
                 }
                 const int64_t nblk = nel / 32;
                 if (wq == WeightQuant::kQ8_0) {
                     bf16_to_q8_tile_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
-                        reinterpret_cast<const uint16_t*>(tmp_dev), reinterpret_cast<int8_t*>(dst),
-                        reinterpret_cast<__half*>(dst + (size_t) nel), (int) item.cols, nblk);
+                        bf16_src, reinterpret_cast<int8_t*>(dst), reinterpret_cast<__half*>(dst + (size_t) nel),
+                        (int) item.cols, nblk);
                 } else {
                     bf16_to_q4_tile_kernel<<<(unsigned) ((nblk + 255) / 256), 256>>>(
-                        reinterpret_cast<const uint16_t*>(tmp_dev), dst,
-                        reinterpret_cast<__half*>(dst + (size_t) nel / 2), (int) item.cols, nblk);
+                        bf16_src, dst, reinterpret_cast<__half*>(dst + (size_t) nel / 2), (int) item.cols, nblk);
                 }
             }
         }

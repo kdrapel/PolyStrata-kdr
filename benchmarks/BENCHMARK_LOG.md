@@ -1,0 +1,66 @@
+# PolyStrata RX 9060 XT (gfx1200) Optimization Benchmark Log
+
+Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the same model and GGUF.
+
+## Phase I - Round 1
+
+- **Date:** 2026-12-11T10:02:11+01:00
+- **Git commit:** `042a95a72be67ed4066f4cfd96fd4b566960268c` (`feature/gfx1200-optims`) — [Engine] poly/basinkv: opt-in Q8_0 GPU hot slab for Metal and CUDA/HIP (#653)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:/09-AI/00-inference/00-poly-strata/gfx1200-optim/build-rocm-win/strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --ple-direct --draft-vocab 65536 --lookup 3`
+- **Notes:** Initial baseline on RX 9060 XT (gfx1200) against local ROCm build. 96k hit ROCm VMM attention-cache grow OOM without --kv-whole.
+
+| Context | Prompt Tokens | Prefill (tok/s) | Prefill (s) | Decode (tok/s) | Gen Tokens | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 328.5 | 12.47 | 34.22 | 128 | 94.0% | 0.2 | 57/69 | - |
+| 8k | 8,192 | 367.0 | 22.32 | 38.93 | 128 | 92.9% | 0.1 | 82/105 | - |
+| 16k | 16,384 | 401.1 | 40.85 | 33.88 | 128 | 93.6% | 0.1 | 58/87 | - |
+| 32k | 32,768 | 439.1 | 74.63 | 31.49 | 128 | 92.9% | 0.0 | 53/66 | - |
+| 64k | 65,536 | 491.3 | 133.39 | 39.12 | 128 | 87.2% | 0.0 | 44/56 | - |
+| 96k | 98,304 | FAILED | - | FAILED | - | - | - | - | `strata-poly: not enough VRAM to grow the attention cache; existing rows are preserved` |
+
+## Phase I - Round 2
+
+- **Date:** 2026-12-11T10:43:42+01:00
+- **Git commit:** `042a95a72be67ed4066f4cfd96fd4b566960268c` (`feature/gfx1200-optims`) — [Engine] poly/basinkv: opt-in Q8_0 GPU hot slab for Metal and CUDA/HIP (#653)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_QWEN4_BELL=1`
+- **Notes:** Unlocked 96k with --vram-pool, removed --ple-direct (OS file cache PLE), enabled STRATA_QWEN4_BELL=1
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1020.8 | +210.7% | 30.05 | -12.2% | 94.7% | 0.3 | 26/43 | `ba2f54516d7142e7` |
+| 8k | 8,192 | 719.8 | +96.1% | 34.96 | -10.2% | 93.5% | 0.2 | 76/89 | `35c2ce5d8e7b8d79` |
+| 16k | 16,384 | 839.3 | +109.2% | 30.59 | -9.7% | 92.1% | 0.1 | 51/58 | `e913e5d2355be955` |
+| 32k | 32,768 | 666.2 | +51.7% | 30.24 | -4.0% | 92.7% | 0.0 | 35/52 | `88f86efa01c0e499` |
+| 64k | 65,536 | 746.0 | +51.8% | 29.66 | -24.2% | 91.6% | 0.0 | 34/49 | `95e0789d12391db1` |
+| 96k | 98,304 | 802.6 | 122.48 | 25.00 | 128 | 90.6% | 0.0 | 32/57 | `9097c6421037fd78` |
+
+## Phase I - Round 3
+
+- **Date:** 2026-12-11T11:03:31+01:00
+- **Git commit:** `042a95a72be67ed4066f4cfd96fd4b566960268c` (dirty) (`feature/gfx1200-optims`) — [Engine] poly/basinkv: opt-in Q8_0 GPU hot slab for Metal and CUDA/HIP (#653)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 1024 --ple-direct --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FULL_GRAPH=1, STRATA_QWEN4_BELL=1`
+- **Notes:** HIP doorbell + multi-row bell + full graph (STRATA_QWEN4_BELL=1, STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FULL_GRAPH=1) + --vram-pool + --ple-direct; also added native GGUF loader to dflash2_poly.cu
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 325.9 | -0.8% | 44.53 | +30.1% | 94.8% | 0.2 | 51/71 | `021a0c2dba894037` |
+| 8k | 8,192 | 351.5 | -4.2% | 54.63 | +40.3% | 93.5% | 0.1 | 81/102 | `6f2f7ee92a04da82` |
+| 16k | 16,384 | 407.0 | +1.5% | 51.25 | +51.3% | 92.8% | 0.0 | 57/83 | `80aaad3b698978aa` |
+
