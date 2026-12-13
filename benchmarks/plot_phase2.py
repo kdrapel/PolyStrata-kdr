@@ -39,18 +39,18 @@ STYLES = {
     },
     "Phase II - Round 3": {
         "label": "Phase II - R3: +GDN/QSA/MoE gfx1200 (2-run avg, margin=384)",
+        "color": "#a78bfa",
+        "ls": "-.",
+        "marker": "D",
+        "lw": 2.4,
+        "ms": 7.0,
+        "zorder": 8,
+    },
+    "Phase II - Final": {
+        "label": "Phase II - Final (372addd48, margin=384, ~1.0 GiB other VRAM)",
         "color": "#22c55e",
         "ls": "-",
         "marker": "^",
-        "lw": 3.0,
-        "ms": 8.5,
-        "zorder": 11,
-    },
-    "Phase II - Round 4": {
-        "label": "Phase II - R4",
-        "color": "#a78bfa",
-        "ls": "-",
-        "marker": "D",
         "lw": 3.0,
         "ms": 8.5,
         "zorder": 12,
@@ -71,7 +71,7 @@ def load_canonical_phase2_runs(all_runs: list[dict]) -> list[dict]:
 
     for r in all_runs:
         phase = r.get("phase", "")
-        if not phase.startswith("Phase II - Round "):
+        if not phase.startswith("Phase II - "):
             continue
         m_full = re.match(r"^(Phase II - Round \d+)\s+\(full\)\s+\(run \d+/\d+\)$", phase)
         if m_full:
@@ -81,7 +81,7 @@ def load_canonical_phase2_runs(all_runs: list[dict]) -> list[dict]:
             grouped[base].append(r)
             continue
         # Single-run canonical full sweep (6 lengths: 4k..96k)
-        if re.match(r"^Phase II - Round \d+$", phase):
+        if re.match(r"^Phase II - (Round \d+|Final)$", phase):
             ok_ms = [m for m in r.get("measurements", []) if m.get("status") != "error"]
             if len(ok_ms) >= 6:
                 if phase not in grouped:
