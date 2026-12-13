@@ -1257,7 +1257,7 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     for (int shift = 24; shift >= 0; shift -= 8) {
         const uint32_t hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
         const uint32_t pfx_hi = prefix & hi_mask;
-        if (shift >= 16) {
+        if (shift >= 16 && nv > 4096) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) hist[warp][i * 32 + lane] = 0;
             for (int b = tid; b < nv; b += 512) {
@@ -1284,8 +1284,8 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
             }
             __syncthreads();
         } else {
-            // Sparse passes (shift == 8, 0): typically <100 elements match pfx_hi, so accumulate directly
-            // into hist_sum[256] and skip zeroing/reducing all 16x256 per-warp bins.
+            // Small-nv (<= 4096) or sparse passes (shift <= 8): accumulate directly into hist_sum[256]
+            // without zeroing/reducing 16x256 per-warp bins.
             if (tid < 256) hist_sum[tid] = 0;
             __syncthreads();
             for (int b = tid; b < nv; b += 512) {
@@ -2058,8 +2058,8 @@ __device__ __forceinline__ void q4_gdn_conv_l2_gates_body(
     const bool is_qk = (b < 2 * k_heads);
     const float q_scale = 1.0f / sqrtf(float(s_dim));
 
-    const float* wc = conv_w + (size_t) c * 4;
-    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + (size_t) c * 4);
+    const float w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
     float* st = past + (size_t) c * 3;
     float s0 = st[0], s1 = st[1], s2 = st[2];
 
@@ -2149,6 +2149,55 @@ __device__ __forceinline__ void q4_gdn_state_reg_body(
     const size_t row_n = 2 * keys + d_inner;
     const size_t mine = ((size_t) h * dim + j) * dim;
     float* col = s + mine;
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (PER == 4) {
+        // 128-bit float4 coalesced state/q/k loads and normal cached float4 snapshot/state stores.
+        float4 cv = *reinterpret_cast<const float4*>(col + lane * 4);
+        float4 qa = make_float4(0.f, 0.f, 0.f, 0.f), ka = make_float4(0.f, 0.f, 0.f, 0.f);
+        float va = 0.0f, da = 0.0f, sa = 0.0f;
+        auto fetch4 = [&](int row, float4& q, float4& kk, float& v, float& dc, float& sh) {
+            const float* x = qkv + (size_t) row * row_n;
+            q = *reinterpret_cast<const float4*>(x + (size_t) hk * dim + lane * 4);
+            kk = *reinterpret_cast<const float4*>(x + keys + (size_t) hk * dim + lane * 4);
+            v = x[2 * keys + (size_t) h * dim + j];
+            dc = decay[(size_t) row * n_head + h];
+            sh = share[(size_t) row * n_head + h];
+        };
+        if (rows > 0) fetch4(0, qa, ka, va, da, sa);
+        bool ovf = false;
+        for (int row = 0; row < rows; ++row) {
+            float4 qb = make_float4(0.f, 0.f, 0.f, 0.f), kb = make_float4(0.f, 0.f, 0.f, 0.f);
+            float vb = 0.0f, db = 0.0f, sb = 0.0f;
+            if (row + 1 < rows) fetch4(row + 1, qb, kb, vb, db, sb);
+            float sk = fmaf(da * cv.x, ka.x, fmaf(da * cv.y, ka.y, fmaf(da * cv.z, ka.z, (da * cv.w) * ka.w)));
+            sk = warp_sum(sk);
+            const float delta = (va - sk) * sa;
+            cv.x = fmaf(da, cv.x, ka.x * delta);
+            cv.y = fmaf(da, cv.y, ka.y * delta);
+            cv.z = fmaf(da, cv.z, ka.z * delta);
+            cv.w = fmaf(da, cv.w, ka.w * delta);
+            void* m = snap_slot_of(snap, stride, snaps, row, snap_fmt);
+            if (m) {
+                if (snap_fmt == 0) {
+                    *reinterpret_cast<float4*>(static_cast<float*>(m) + mine + lane * 4) = cv;
+                } else {
+                    uint16_t* mh = static_cast<uint16_t*>(m) + mine + lane * 4;
+                    mh[0] = (snap_fmt == 1) ? q4_snap_pack_f16(cv.x, ovf) : q4_snap_pack_bf16(cv.x);
+                    mh[1] = (snap_fmt == 1) ? q4_snap_pack_f16(cv.y, ovf) : q4_snap_pack_bf16(cv.y);
+                    mh[2] = (snap_fmt == 1) ? q4_snap_pack_f16(cv.z, ovf) : q4_snap_pack_bf16(cv.z);
+                    mh[3] = (snap_fmt == 1) ? q4_snap_pack_f16(cv.w, ovf) : q4_snap_pack_bf16(cv.w);
+                }
+            }
+            float o = fmaf(cv.x, qa.x, fmaf(cv.y, qa.y, fmaf(cv.z, qa.z, cv.w * qa.w)));
+            o = warp_sum(o);
+            if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
+            qa = qb; ka = kb; va = vb; da = db; sa = sb;
+        }
+        if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
+        *reinterpret_cast<float4*>(col + lane * 4) = cv;
+        return;
+    }
+#endif
     float c[PER];
 #pragma unroll
     for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
