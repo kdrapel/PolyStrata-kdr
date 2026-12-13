@@ -5554,12 +5554,14 @@ void Engine::follow(int written) {
         const char* v = std::getenv("STRATA_POLY_FOLLOW_EVERY");
         return (v && *v) ? std::atoi(v) : 1;
     }();
-    if (follow_every == 0) return;
-    if (follow_every > 1) {
-        static int follow_acc = 0;
-        follow_acc += std::max(1, written);
-        if (follow_acc < follow_every) return;
-        follow_acc = 0;
+    if (written > 0) {
+        if (follow_every == 0) return;
+        if (follow_every > 1) {
+            static int follow_acc = 0;
+            follow_acc += written;
+            if (follow_acc < follow_every) return;
+            follow_acc = 0;
+        }
     }
     const size_t ne = (size_t) n_expert_;
 #if !defined(STRATA_GPU_METAL)
