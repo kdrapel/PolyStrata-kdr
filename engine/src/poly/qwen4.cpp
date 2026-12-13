@@ -364,6 +364,14 @@ void Qwen4::load_geometry() {
         need(idx_heads_ > 0 && idx_dim_ > 0 && idx_dim_ % 32 == 0 && idx_dim_ <= 256, "bad indexer geometry");
         need(idx_top_k_ > 0 && idx_top_k_ % max_ratio == 0, "bad indexer.top_k");
         need(max_ratio < kIdxRawRing, "compress_ratio exceeds indexer ring size");
+        if (const char* v = std::getenv("STRATA_POLY_QSA_TOPK"); v && v[0] != '\0') {
+            const int req = std::atoi(v);
+            if (req > 0 && req < idx_top_k_ && (req % max_ratio) == 0) {
+                std::fprintf(stderr, "strata-poly: qwen4: STRATA_POLY_QSA_TOPK=%d active (model default %d)\n",
+                             req, idx_top_k_);
+                idx_top_k_ = req;
+            }
+        }
         qsa_sel_cap_ = idx_top_k_ + max_ratio - 1;
     }
 
