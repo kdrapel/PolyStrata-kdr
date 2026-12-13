@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -69,10 +70,27 @@ static_assert(sizeof(PolyMoeGroups) <= 1024, "PolyMoeGroups must fit kMmvqIdsGro
 // ---- Low-level device helpers (CUDA + wave32 HIP) ----
 
 __device__ __forceinline__ int get_int_b2(const void* x, int i32) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // RDNA 4 / GCN natively supports 2-byte-aligned 32-bit global_load_dword.
+    int x32;
+    __builtin_memcpy(&x32, static_cast<const uint16_t*>(x) + 2 * i32, sizeof(x32));
+    return x32;
+#else
     const uint16_t* x16 = static_cast<const uint16_t*>(x);
     int x32 = static_cast<int>(x16[2 * i32 + 0]);
     x32 |= static_cast<int>(x16[2 * i32 + 1]) << 16;
     return x32;
+#endif
+}
+
+__device__ __forceinline__ int2 get_int2_b2(const void* x, int i32) {
+#if defined(__HIP_PLATFORM_AMD__)
+    int2 v;
+    __builtin_memcpy(&v, static_cast<const uint16_t*>(x) + 2 * i32, sizeof(v));
+    return v;
+#else
+    return make_int2(get_int_b2(x, i32), get_int_b2(x, i32 + 1));
+#endif
 }
 
 __device__ __forceinline__ int get_int_b4(const void* x, int i32) {
@@ -114,17 +132,13 @@ __device__ __forceinline__ int2 get_int_from_table_16(int q4, const int8_t* tabl
 }
 
 __device__ __forceinline__ int iq2_swar_neg(uint32_t g, uint32_t nib) {
-    // All iq2*_grid bytes are in {8, 25, 43} (>= 1), so (g ^ m) + b negates 1-bit masked bytes with no carry.
+    // All iq2*_grid and iq3*_grid bytes are non-zero (>= 1), so (g ^ m) + b negates 1-bit masked bytes with no carry.
     const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
     const uint32_t m = (b << 8) - b;
     return static_cast<int>((g ^ m) + b);
 }
 
-__device__ __forceinline__ int nib_mask(uint32_t n) {
-    const uint32_t b = ((n & 0x0Fu) * 0x00204081u) & 0x01010101u;
-    return static_cast<int>((b << 8) - b);
-}
-
+#if !defined(__HIP_PLATFORM_AMD__)
 template <int N>
 __device__ __forceinline__ void stage_iq2_split(uint32_t* s_buf, const uint64_t* src, int tid, int nthreads) {
     // Split 64-bit codebook entries into grid_lo[0..N-1] and grid_hi[N..2*N-1] for bank-conflict-free LDS.32 lookups.
@@ -135,20 +149,7 @@ __device__ __forceinline__ void stage_iq2_split(uint32_t* s_buf, const uint64_t*
         s_buf[N + i] = v.y;
     }
 }
-
-__device__ __forceinline__ void stage_iq3xxs_masks(uint32_t* s_buf, int tid, int nthreads) {
-    for (int u = tid; u < 128; u += nthreads) {
-        const uint32_t s = static_cast<uint32_t>(u) | ((__popc(static_cast<uint32_t>(u)) & 1u) << 7);
-        uint32_t ml = 0, mh = 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            ml |= ((s >> i) & 1u) * (0xffu << (8 * i));
-            mh |= ((s >> (4 + i)) & 1u) * (0xffu << (8 * i));
-        }
-        s_buf[256 + u] = ml;
-        s_buf[384 + u] = mh;
-    }
-}
+#endif
 
 __device__ __forceinline__ void k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(scales8);
@@ -249,17 +250,28 @@ template <> struct Split<16> {  // IQ2_XXS: split-bank u32 LDS + SWAR sign negat
     struct W { int g[8]; int ls; float dw; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq2_xxs* bq2 = static_cast<const block_iq2_xxs*>(vbq) + kbx;
-        const int q2 = get_int_b2(bq2->qs, iqs);
+        const int2 q2_pair = get_int2_b2(bq2->qs, iqs);
+        const int q2 = q2_pair.x;
         const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(&q2);
-        const uint32_t aux32 = static_cast<uint32_t>(get_int_b2(bq2->qs, iqs + 1));
+        const uint32_t aux32 = static_cast<uint32_t>(q2_pair.y);
         W r;
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint2* g2 = reinterpret_cast<const uint2*>(iq2xxs_grid);
+#endif
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint32_t idx = aux8[k0 / 2];
             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
             const uint32_t s = v | ((__popc(v) & 1u) << 7);
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) s_grid;
+            const uint2 gv = g2[idx];
+            const uint32_t gx = gv.x;
+            const uint32_t gy = gv.y;
+#else
             const uint32_t gx = s_grid[idx];
             const uint32_t gy = s_grid[256 + idx];
+#endif
             r.g[k0 + 0] = iq2_swar_neg(gx, s);
             r.g[k0 + 1] = iq2_swar_neg(gy, s >> 4);
         }
@@ -280,18 +292,28 @@ template <> struct Split<16> {  // IQ2_XXS: split-bank u32 LDS + SWAR sign negat
 template <> struct Split<17> : SplitLs2 {  // IQ2_XS: split-bank u32 LDS + SWAR sign negation
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq2_xs* bq2 = static_cast<const block_iq2_xs*>(vbq) + kbx;
-        const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+        const int2 q2_packed = get_int2_b2(bq2->qs, iqs);
         const uint16_t* q2 = reinterpret_cast<const uint16_t*>(&q2_packed);
         W r;
         r.ls0 = bq2->scales[iqs / 2] & 0x0F;
         r.ls1 = bq2->scales[iqs / 2] >> 4;
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint2* g2 = reinterpret_cast<const uint2*>(iq2xs_grid);
+#endif
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t idx = q2[l0 / 2] & 0x1FFu;
             const uint32_t v = (q2[l0 / 2] >> 9) & 0x7Fu;
             const uint32_t s = v | ((__popc(v) & 1u) << 7);
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) s_grid;
+            const uint2 gv = g2[idx];
+            const uint32_t gx = gv.x;
+            const uint32_t gy = gv.y;
+#else
             const uint32_t gx = s_grid[idx];
             const uint32_t gy = s_grid[512 + idx];
+#endif
             r.g[l0 + 0] = iq2_swar_neg(gx, s);
             r.g[l0 + 1] = iq2_swar_neg(gy, s >> 4);
         }
@@ -311,12 +333,22 @@ template <> struct Split<22> : SplitLs2 {  // IQ2_S: split-bank u32 LDS + SWAR s
         W r;
         r.ls0 = bq2->scales[iqs / 2] & 0x0F;
         r.ls1 = bq2->scales[iqs / 2] >> 4;
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint2* g2 = reinterpret_cast<const uint2*>(iq2s_grid);
+#endif
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t idx = static_cast<uint32_t>(qs[l0 / 2] | ((qh << (8 - l0)) & 0x300));
             const uint32_t sb = signs_packed_8[l0 / 2];
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) s_grid;
+            const uint2 gv = g2[idx];
+            const uint32_t gx = gv.x;
+            const uint32_t gy = gv.y;
+#else
             const uint32_t gx = s_grid[idx];
             const uint32_t gy = s_grid[1024 + idx];
+#endif
             r.g[l0 + 0] = iq2_swar_neg(gx, sb);
             r.g[l0 + 1] = iq2_swar_neg(gy, sb >> 4);
         }
@@ -325,23 +357,28 @@ template <> struct Split<22> : SplitLs2 {  // IQ2_S: split-bank u32 LDS + SWAR s
     }
 };
 
-template <> struct Split<18> {  // IQ3_XXS: staged grid + staged sign masks
+template <> struct Split<18> {  // IQ3_XXS: staged grid + SWAR sign negation
     struct W { int g[8]; int ls; float dw; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq3_xxs* bq3 = static_cast<const block_iq3_xxs*>(vbq) + kbx;
-        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
+        const int2 q3_packed = get_int2_b2(bq3->qs, iqs);
         const uint8_t* q3 = reinterpret_cast<const uint8_t*>(&q3_packed);
         const uint32_t aux32 = static_cast<uint32_t>(get_int_b2(bq3->qs, QK_K / 16 + iqs / 2));
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) s_grid;
+            const uint32_t gx = iq3xxs_grid[q3[l0 + 0]];
+            const uint32_t gy = iq3xxs_grid[q3[l0 + 1]];
+#else
             const uint32_t gx = s_grid[q3[l0 + 0]];
             const uint32_t gy = s_grid[q3[l0 + 1]];
+#endif
             const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
-            const uint32_t ml = s_grid[256 + v];
-            const uint32_t mh = s_grid[384 + v];
-            r.g[l0 + 0] = static_cast<int>((gx ^ ml) + (ml & 0x01010101u));
-            r.g[l0 + 1] = static_cast<int>((gy ^ mh) + (mh & 0x01010101u));
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            r.g[l0 + 0] = iq2_swar_neg(gx, s);
+            r.g[l0 + 1] = iq2_swar_neg(gy, s >> 4);
         }
         r.ls = static_cast<int>(aux32 >> 28);
         r.dw = __half2float(bq3->d);
@@ -357,11 +394,11 @@ template <> struct Split<18> {  // IQ3_XXS: staged grid + staged sign masks
     }
 };
 
-template <> struct Split<21> {  // IQ3_S: staged grid + staged sign masks
+template <> struct Split<21> {  // IQ3_S: staged grid + SWAR sign negation
     struct W { int g[8]; int ls; float dw; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq3_s* bq3 = static_cast<const block_iq3_s*>(vbq) + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+        const int2 qs_packed = get_int2_b2(bq3->qs, iqs);
         const uint8_t* qs = reinterpret_cast<const uint8_t*>(&qs_packed);
         const int qh = bq3->qh[iqs / 2];
         const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
@@ -369,12 +406,17 @@ template <> struct Split<21> {  // IQ3_S: staged grid + staged sign masks
         W r;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
+#if defined(__HIP_PLATFORM_AMD__)
+            (void) s_grid;
+            const uint32_t gx = iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+            const uint32_t gy = iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+#else
             const uint32_t gx = s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
             const uint32_t gy = s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
-            const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]];
-            const uint32_t mh = s_grid[768 + signs_packed_8[l0 / 2]];
-            r.g[l0 + 0] = static_cast<int>((gx ^ ml) + (ml & 0x01010101u));
-            r.g[l0 + 1] = static_cast<int>((gy ^ mh) + (mh & 0x01010101u));
+#endif
+            const uint32_t sb = signs_packed_8[l0 / 2];
+            r.g[l0 + 0] = iq2_swar_neg(gx, sb);
+            r.g[l0 + 1] = iq2_swar_neg(gy, sb >> 4);
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
         r.dw = __half2float(bq3->d);
@@ -680,13 +722,28 @@ template <> struct Split<14> {  // Q6_K
 
 template <int TY>
 __host__ __device__ constexpr int grid_words() {
+#if defined(__HIP_PLATFORM_AMD__)
+    // RDNA 4 / GCN: 1–8 KB IQ2/IQ3 codebooks stay hot in the 32 KB L0 vector cache,
+    // avoiding per-CTA LDS staging overhead and freeing 2–8 KB LDS per workgroup.
+    return (TY == 19 || TY == 29) ? 2048 : 1;
+#else
     return (TY == 22 || TY == 19 || TY == 29) ? 2048 :
-           (TY == 17 || TY == 21) ? 1024 :
-           (TY == 16 || TY == 18) ? 512 : 1;
+           (TY == 17) ? 1024 :
+           (TY == 16 || TY == 21) ? 512 :
+           (TY == 18) ? 256 : 1;
+#endif
 }
 
 template <int TY, int NT>
 __device__ __forceinline__ void stage_grid(uint32_t* sgrid, int tid) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (TY == 19 || TY == 29) {
+        for (int i = tid; i < 2048; i += NT) sgrid[i] = iq1s_grid_gpu[i];
+    } else {
+        (void) sgrid;
+        (void) tid;
+    }
+#else
     if constexpr (TY == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, NT);
     } else if constexpr (TY == 17) {
@@ -695,16 +752,12 @@ __device__ __forceinline__ void stage_grid(uint32_t* sgrid, int tid) {
         stage_iq2_split<1024>(sgrid, iq2s_grid, tid, NT);
     } else if constexpr (TY == 18) {
         for (int i = tid; i < 256; i += NT) sgrid[i] = iq3xxs_grid[i];
-        stage_iq3xxs_masks(sgrid, tid, NT);
     } else if constexpr (TY == 21) {
         for (int i = tid; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
-        for (int i = tid; i < 256; i += NT) {
-            sgrid[512 + i] = static_cast<uint32_t>(nib_mask(static_cast<uint32_t>(i)));
-            sgrid[768 + i] = static_cast<uint32_t>(nib_mask(static_cast<uint32_t>(i) >> 4));
-        }
     } else if constexpr (TY == 19 || TY == 29) {
         for (int i = tid; i < 2048; i += NT) sgrid[i] = iq1s_grid_gpu[i];
     }
+#endif
 }
 
 // ---- Kernel 0: 64-thread GPU expert deduplication into contiguous group slices (n_tok > 1 && rr <= 64) ----
@@ -841,7 +894,7 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 
     for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
         const int cn = min(kLdsNt, e1 - c0);
-        __syncthreads();
+        if (c0 > e0 || grid_words<TG>() > 1) __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int tok = grp != nullptr ? static_cast<int>(grp->ent_tok[c0 + j]) : ((c0 + j) / n_used);
             const int* src = reinterpret_cast<const int*>(xq + static_cast<size_t>(tok) * xb);
@@ -965,7 +1018,7 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 
     for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
         const int cn = min(kLdsNt, e1 - c0);
-        __syncthreads();
+        if (c0 > e0 || grid_words<TD>() > 1) __syncthreads();
         {
             const int* src = reinterpret_cast<const int*>(hq + static_cast<size_t>(c0) * hb);
             for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];

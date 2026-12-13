@@ -449,6 +449,10 @@ int main(int argc, char** argv) {
 
     if (bench) {
         const FormatCase kBench[] = {
+            {16, 21, "IQ2_XXS+IQ3_S"},
+            {16, 16, "IQ2_XXS"},
+            {21, 21, "IQ3_S"},
+            {22, 22, "IQ2_S"},
             {17, 17, "IQ2_XS"},
             {17, 11, "IQ2_XS+Q3_K"},
             {23, 23, "IQ4_XS"},
