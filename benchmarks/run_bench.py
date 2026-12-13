@@ -168,6 +168,33 @@ def probe_gpu(build_dir: Path, env: dict[str, str]) -> dict[str, Any]:
     return {"list_devices": (p.stdout + p.stderr).strip()}
 
 
+def _sys_ram_mib() -> tuple[int, int]:
+    """Return (used_mib, total_mib) of physical system RAM on Windows (0, 0 on failure)."""
+    try:
+        import ctypes
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            total = int(st.ullTotalPhys // (1024 * 1024))
+            used = int((st.ullTotalPhys - st.ullAvailPhys) // (1024 * 1024))
+            return used, total
+    except Exception:
+        pass
+    return 0, 0
+
+
 def run_single(
     exe: Path,
     base_args: list[str],
@@ -177,6 +204,7 @@ def run_single(
     env: dict[str, str],
     cwd: Path,
 ) -> dict[str, Any]:
+    ram_used_mib, ram_total_mib = _sys_ram_mib()
     cmd = [
         str(exe),
         *base_args,
@@ -262,6 +290,18 @@ def run_single(
         ):
             startup_notes.append(line.strip())
 
+    other_vram_mib = None
+    resident_experts = None
+    total_experts = None
+    for note in startup_notes:
+        mo = re.search(r"other programs hold\s+(\d+)\s+MiB", note)
+        if mo:
+            other_vram_mib = int(mo.group(1))
+        me = re.search(r"(\d+)\s+of\s+(\d+)\s+routed experts in VRAM", note)
+        if me:
+            resident_experts = int(me.group(1))
+            total_experts = int(me.group(2))
+
     draft_accepted = int(m.group("draft_right"))
     draft_total = int(m.group("draft_total"))
     verify_steps_est = max(1, generated_tokens - draft_accepted)
@@ -280,6 +320,11 @@ def run_single(
         "ms_per_step": round(ms_per_step, 2),
         "finish": m.group("finish"),
         "vram_expert_hit_pct": float(m.group("vram_hit_pct")),
+        "other_vram_mib": other_vram_mib,
+        "resident_experts": resident_experts,
+        "total_experts": total_experts,
+        "other_ram_mib": ram_used_mib,
+        "total_ram_mib": ram_total_mib,
         "cpu_expert_ms_per_tok": float(m.group("cpu_ms")),
         "router_wait_ms_per_tok": float(m.group("router_wait_ms")),
         "swapped_experts": int(m.group("swapped")),
@@ -294,10 +339,14 @@ def run_single(
         "startup_notes": startup_notes[:12],
     }
 
+    ov_str = f"{other_vram_mib} MiB" if other_vram_mib is not None else "?"
+    ram_str = f"{ram_used_mib/1024:.1f}/{ram_total_mib/1024:.0f} GiB" if ram_total_mib else "?"
+    exp_str = f"{resident_experts}/{total_experts}" if resident_experts is not None else "?"
     print(
         f"    {rec['context_label']:>3s}: prefill {prefill_tok_s:7.1f} tok/s ({prefill_ms/1000:.2f}s) | "
         f"decode {decode_tok_s:6.2f} tok/s ({ms_per_step:4.1f} ms/step) | "
-        f"VRAM hits {rec['vram_expert_hit_pct']:5.1f}% | CPU {rec['cpu_expert_ms_per_tok']:5.1f} ms/tok | "
+        f"VRAM hits {rec['vram_expert_hit_pct']:5.1f}% ({exp_str}) | "
+        f"other VRAM {ov_str} | RAM {ram_str} | "
         f"drafts {draft_accepted}/{draft_total} | wall {wall_s:.1f}s",
         flush=True,
     )
