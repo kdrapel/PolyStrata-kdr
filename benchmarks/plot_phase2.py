@@ -20,7 +20,7 @@ OUT_PNG = REPO_ROOT / "benchmarks" / "bench_phase2_evolution.png"
 
 STYLES = {
     "Phase II - Round 1": {
-        "label": "Phase II - R1: Baseline (tail-aligned, R12 engine)",
+        "label": "Phase II - R1: Baseline (tail-aligned, margin=128)",
         "color": "#38bdf8",
         "ls": "--",
         "marker": "o",
@@ -29,7 +29,7 @@ STYLES = {
         "zorder": 5,
     },
     "Phase II - Round 2": {
-        "label": "Phase II - R2",
+        "label": "Phase II - R2 (margin=384)",
         "color": "#f59e0b",
         "ls": "-.",
         "marker": "s",
@@ -38,16 +38,7 @@ STYLES = {
         "zorder": 7,
     },
     "Phase II - Round 3": {
-        "label": "Phase II - R3",
-        "color": "#a78bfa",
-        "ls": "-",
-        "marker": "D",
-        "lw": 2.5,
-        "ms": 7.0,
-        "zorder": 9,
-    },
-    "Phase II - Round 4": {
-        "label": "Phase II - R4",
+        "label": "Phase II - R3: +GDN/QSA/MoE gfx1200 (2-run avg, margin=384)",
         "color": "#22c55e",
         "ls": "-",
         "marker": "^",
@@ -55,16 +46,77 @@ STYLES = {
         "ms": 8.5,
         "zorder": 11,
     },
+    "Phase II - Round 4": {
+        "label": "Phase II - R4",
+        "color": "#a78bfa",
+        "ls": "-",
+        "marker": "D",
+        "lw": 3.0,
+        "ms": 8.5,
+        "zorder": 12,
+    },
 }
 
 FALLBACK_COLORS = ["#22c55e", "#f472b6", "#2dd4bf", "#facc15", "#fb7185"]
 
 
+def load_canonical_phase2_runs(all_runs: list[dict]) -> list[dict]:
+    """Collect canonical full-sweep Phase II runs, averaging '(full) (run i/n)' repeats."""
+    import re
+    from collections import defaultdict
+
+    out: list[dict] = []
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    order: list[str] = []
+
+    for r in all_runs:
+        phase = r.get("phase", "")
+        if not phase.startswith("Phase II - Round "):
+            continue
+        m_full = re.match(r"^(Phase II - Round \d+)\s+\(full\)\s+\(run \d+/\d+\)$", phase)
+        if m_full:
+            base = m_full.group(1)
+            if base not in grouped:
+                order.append(base)
+            grouped[base].append(r)
+            continue
+        # Single-run canonical full sweep (6 lengths: 4k..96k)
+        if re.match(r"^Phase II - Round \d+$", phase):
+            ok_ms = [m for m in r.get("measurements", []) if m.get("status") != "error"]
+            if len(ok_ms) >= 6:
+                if phase not in grouped:
+                    order.append(phase)
+                grouped[phase].append(r)
+
+    for base in order:
+        grp = grouped[base]
+        if len(grp) == 1:
+            out.append(grp[0])
+            continue
+        by_len: dict[int, list[dict]] = defaultdict(list)
+        for r in grp:
+            for m in r.get("measurements", []):
+                if m.get("status") != "error":
+                    by_len[m["prompt_tokens"]].append(m)
+        avg_ms = []
+        for length in sorted(by_len):
+            ms_list = by_len[length]
+            avg_ms.append({
+                "prompt_tokens": length,
+                "status": "ok",
+                "prefill_tok_s": sum(m["prefill_tok_s"] for m in ms_list) / len(ms_list),
+                "decode_tok_s": sum(m["decode_tok_s"] for m in ms_list) / len(ms_list),
+                "ms_per_step": sum(m.get("ms_per_step", 0.0) for m in ms_list) / len(ms_list),
+            })
+        out.append({"phase": base, "measurements": avg_ms})
+    return out
+
+
 def main() -> int:
     all_runs = json.loads(RESULTS_JSON.read_text(encoding="utf-8"))
-    runs = [r for r in all_runs if r.get("phase", "").startswith("Phase II")]
+    runs = load_canonical_phase2_runs(all_runs)
     if not runs:
-        raise RuntimeError("No 'Phase II' runs found in benchmarks/results.json")
+        raise RuntimeError("No canonical 'Phase II' full-sweep runs found in benchmarks/results.json")
 
     bg_fig = "#0f1523"
     bg_ax = "#171f30"
@@ -139,20 +191,28 @@ def main() -> int:
 
         if idx == 0 or is_latest:
             for x, tg, pp, ms in zip(xs, tgs, pps, ms_steps):
-                dy_tg = 11 if is_latest else -16
-                dy_pp = 12 if is_latest else -15
                 if len(runs) == 1:
                     dy_tg = 12 if x != 16 else -22
                     dy_pp = 12 if x != 4 else -16
+                elif is_latest:
+                    r1_tg = first_data.get(x, (0.0, tg, 0.0))[1]
+                    dy_tg = 12 if tg >= r1_tg else -26
+                    if x == 4:
+                        dy_tg = -26
+                    dy_pp = 12
+                else:
+                    dy_tg = 10 if x in (4, 8, 64, 96) else -16
+                    dy_pp = -16
+                dx_tg = -6 if (is_latest and x == 4) else (6 if (is_latest and x == 8) else 0)
                 tg_lbl = f"{tg:.1f}\n({ms:.1f}ms)" if (is_latest and ms > 0) else f"{tg:.1f}"
-                ax_tg.annotate(tg_lbl, (x, tg), xytext=(0, dy_tg), textcoords="offset points",
-                               ha="center", fontsize=8.5, fontweight="bold", color=st["color"])
+                ax_tg.annotate(tg_lbl, (x, tg), xytext=(dx_tg, dy_tg), textcoords="offset points",
+                               ha="center", fontsize=8.3, fontweight="bold", color=st["color"])
                 ax_pp.annotate(f"{pp:.0f}", (x, pp), xytext=(0, dy_pp), textcoords="offset points",
                                ha="center", fontsize=9.0, fontweight="bold", color=st["color"])
 
-    # 80 t/s target reference line on Decode
-    ax_tg.axhline(80.0, color="#22c55e", linestyle="--", linewidth=1.2, alpha=0.85, zorder=2)
-    ax_tg.text(95, 81.5, "80 t/s Phase II target", color="#22c55e", fontsize=9.5, style="italic", ha="right")
+    # 90 t/s target reference line on Decode
+    ax_tg.axhline(90.0, color="#22c55e", linestyle="--", linewidth=1.2, alpha=0.85, zorder=2)
+    ax_tg.text(95, 91.5, "90 t/s Phase II target", color="#22c55e", fontsize=9.5, style="italic", ha="right")
 
     # Summary callout box on latest Phase II run
     if 4 in latest_data and 96 in latest_data:
@@ -205,11 +265,11 @@ def main() -> int:
     ax_pp.set_xticks(xticks)
     ax_pp.set_xticklabels(xticklabels)
     ax_pp.set_xlim(0, 102)
-    ax_pp.set_ylim(0, 1700)
+    ax_pp.set_ylim(0, 1850)
     ax_pp.legend(loc="lower center", bbox_to_anchor=(0.48, 0.02), fontsize=8.5, facecolor="#111827", edgecolor=spine_col, framealpha=0.92)
 
-    n_rounds = len(runs)
-    r_title = "Round 1" if n_rounds == 1 else f"Rounds 1–{n_rounds}"
+    latest_phase = runs[-1]["phase"]
+    r_title = latest_phase.replace("Phase II - ", "") if len(runs) == 1 else f"Round 1 vs {latest_phase.replace('Phase II - ', '')}"
     fig.suptitle(
         f"Qwen4-35B-A3B (IQ3_XXS) on RX 9060 XT 16GB (gfx1200) — PolyStrata Phase II {r_title} (Tail-Aligned)",
         fontsize=15,
