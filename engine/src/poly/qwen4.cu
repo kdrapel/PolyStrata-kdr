@@ -5093,6 +5093,22 @@ q4_qsa_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __r
     for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
 
     static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
+#if defined(__HIP_PLATFORM_AMD__)
+    typedef _Float16 qsa_nv4_f16x2 __attribute__((ext_vector_type(2)));
+    qsa_nv4_f16x2 qr_h2[8][4];
+    if constexpr (G8) {
+        const int d0 = lane * 8;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float q0 = (d0 < dim) ? sq[h][d0 + 2 * j] : 0.0f;
+                const float q1 = (d0 < dim) ? sq[h][d0 + 2 * j + 1] : 0.0f;
+                qr_h2[h][j] = qsa_nv4_f16x2{(_Float16) q0, (_Float16) q1};
+            }
+        }
+    }
+#else
     float qr[8][8];
     if constexpr (G8) {
         const int d0 = lane * 8;
@@ -5102,6 +5118,7 @@ q4_qsa_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __r
             for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
         }
     }
+#endif
 
     for (int c0 = 0; c0 < n_ids; c0 += kQsaChunk) {
         const int n_here = min(kQsaChunk, n_ids - c0);
@@ -5128,6 +5145,41 @@ q4_qsa_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __r
                 for (int h = 0; h < 8; ++h) dot[h] = 0.0f;
                 const int d0 = lane * 8;
                 if (d0 < dim) {
+#if defined(__HIP_PLATFORM_AMD__)
+                    // ROCmFP4-style register-only v_perm E2M1 decode (half-scale int8: 0,±1,±2,±3,±4,±6,±8,±12) + fdot2.
+                    const int packed_bytes = dim >> 1;
+                    const size_t head_bytes = (size_t) packed_bytes + (size_t) (dim / kKvNvfp4Group);
+                    const uint8_t* base = k_nvfp4 + (row * (size_t) n_kv + (size_t) kvh) * head_bytes;
+                    const float sf_half = kv_nvfp4_ue4m3_to_f32(__ldg(base + packed_bytes + (d0 >> 4))) * 0.5f;
+                    uint32_t w;
+                    __builtin_memcpy(&w, base + (d0 >> 1), sizeof(w));
+                    constexpr uint32_t v0 = 0x03020100u;
+                    constexpr uint32_t v1 = 0x0c080604u;
+                    constexpr uint32_t v2 = 0xfdfeff00u;
+                    constexpr uint32_t v3 = 0xf4f8fafcu;
+                    const uint32_t q_even = w;
+                    const uint32_t q_odd  = w >> 4;
+                    const uint32_t el = __builtin_amdgcn_perm(v1, v0, q_even & 0x07070707u);
+                    const uint32_t ol = __builtin_amdgcn_perm(v1, v0, q_odd  & 0x07070707u);
+                    const uint32_t eh = __builtin_amdgcn_perm(v3, v2, q_even & 0x07070707u);
+                    const uint32_t oh = __builtin_amdgcn_perm(v3, v2, q_odd  & 0x07070707u);
+                    const uint32_t pe = __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1));
+                    const uint32_t po = __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd  & 0x08080808u) >> 1));
+                    const int8_t* be = reinterpret_cast<const int8_t*>(&pe);
+                    const int8_t* bo = reinterpret_cast<const int8_t*>(&po);
+                    qsa_nv4_f16x2 kh2[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) kh2[j] = qsa_nv4_f16x2{(_Float16) be[j], (_Float16) bo[j]};
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        float d_acc = 0.0f;
+                        d_acc = __builtin_amdgcn_fdot2(kh2[0], qr_h2[h][0], d_acc, false);
+                        d_acc = __builtin_amdgcn_fdot2(kh2[1], qr_h2[h][1], d_acc, false);
+                        d_acc = __builtin_amdgcn_fdot2(kh2[2], qr_h2[h][2], d_acc, false);
+                        d_acc = __builtin_amdgcn_fdot2(kh2[3], qr_h2[h][3], d_acc, false);
+                        dot[h] = d_acc * sf_half;
+                    }
+#else
                     float k8[8];
                     load_k8_nvfp4(k_nvfp4, row, kvh, n_kv, dim, d0, k8);
 #pragma unroll
@@ -5135,6 +5187,7 @@ q4_qsa_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __r
                         dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
                                   k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
                     }
+#endif
                 }
                 const bool b16 = (lane & 16) != 0;
                 float r4[4];

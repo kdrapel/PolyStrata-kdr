@@ -271,12 +271,11 @@ void Qwen4::load_geometry() {
                                  " needs n_kv*head_dim to be a multiple of 32; got " + std::to_string(n_kv_ * head_dim_));
     if (nvfp4_kv()) {
 #if defined(STRATA_GPU_METAL)
-        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ GPU; it is not supported on Metal");
-#elif defined(STRATA_USE_HIP)
-        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ GPU; it is not supported on AMD HIP");
+        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ or AMD HIP GPU; it is not supported on Metal");
 #elif defined(STRATA_GPU_SYCL)
-        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ GPU; it is not supported on Intel SYCL");
+        throw std::runtime_error("--kv nvfp4 requires an NVIDIA CUDA SM80+ or AMD HIP GPU; it is not supported on Intel SYCL");
 #else
+#if !defined(STRATA_USE_HIP)
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_) != cudaSuccess)
@@ -286,6 +285,7 @@ void Qwen4::load_geometry() {
             throw std::runtime_error("--kv nvfp4 requires an NVIDIA Ampere or newer GPU (SM80+); device " +
                                      std::to_string(device_) + " is SM " + std::to_string(major) + "." +
                                      std::to_string(minor));
+#endif
         if (head_dim_ <= 0 || head_dim_ > 256 || (head_dim_ % kKvNvfp4Group) != 0)
             throw std::runtime_error("--kv nvfp4 requires head_dim to be a multiple of 16 up to 256; got " +
                                      std::to_string(head_dim_));
