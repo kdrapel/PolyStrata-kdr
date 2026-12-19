@@ -4,7 +4,7 @@
   "log": "D:/09-AI/00-inference/00-poly-strata/gfx1200-optim/engine.log",
   "lib_dirs": ["D:/AMD/ROCM/build/bin"],
   "model": "D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-  "tokenizer": "D:/09-AI/00-inference/strata-poly-windows-x64-hip-rdna4-12b1aa6eb62bc3af/tokenizer-qwen4/tokenizer",
+  "tokenizer": "D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/tokenizer-qwen4/tokenizer",
   "model_name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
   "host": "127.0.0.1",
   "port": 9090,

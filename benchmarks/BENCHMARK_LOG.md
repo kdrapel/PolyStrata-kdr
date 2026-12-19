@@ -630,3 +630,158 @@ Tracked context-length sweep (`4k`, `8k`, `16k`, `32k`, `64k`, `96k`) on the sam
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | 64k | 65,536 | 1546.0 | +214.7% | 87.10 | +122.6% | 96.5% | 0.0 | 47/83 | `731bb6241cb9a8e8` |
 
+## Phase III - IQ2_S all-VRAM test
+
+- **Date:** 2026-12-13T17:46:46+01:00
+- **Git commit:** `0291cf12757a6a7b5fe126040c1527864bf84827` (`feature/gfx1200-optims`) — [Benchmark] Phase III Round 4: tail-skip 5/6 + tail-renorm 64k screening
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ2_S`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf --ple-gguf D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf --max-context 131072 --kv nvfp4 --dense-requant q4_k+head --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1741.5 | +430.1% | 118.85 | +247.3% | 100.0% | 0.0 | 68/106 | `24d855c48c9a29e7` |
+| 8k | 8,192 | 1819.1 | +395.7% | 157.18 | +303.8% | 100.0% | 0.0 | 78/94 | `4ff1ea269784ffbf` |
+| 16k | 16,384 | 1882.4 | +369.3% | 118.30 | +249.2% | 100.0% | 0.0 | 66/107 | `e28e8692c7ddc7ab` |
+| 32k | 32,768 | 1884.1 | +329.1% | 115.35 | +266.3% | 100.0% | 0.0 | 62/92 | `1108484b38dc2736` |
+| 64k | 65,536 | 1842.8 | +275.1% | 111.95 | +186.2% | 100.0% | 0.0 | 61/90 | `6ef2e602984a62ed` |
+| 96k | 98,304 | 1701.9 | 57.76 | 124.11 | 128 | 100.0% | 0.0 | 72/96 | `227db36c05268ddc` |
+
+## Phase III - IQ3_XXS sweep
+
+- **Date:** 2026-12-13T18:11:37+01:00
+- **Git commit:** `0291cf12757a6a7b5fe126040c1527864bf84827` (dirty) (`feature/gfx1200-optims`) — [Benchmark] Phase III Round 4: tail-skip 5/6 + tail-renorm 64k screening
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --kv nvfp4 --dense-requant q4_k+head --tail-skip 5 --tail-renorm`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 543.2 | +65.4% | 55.57 | +62.4% | 37.0% | 0.2 | 40/59 | `265a7d1897243a40` |
+| 8k | 8,192 | 1175.8 | +220.4% | 58.20 | +49.5% | 42.4% | 0.1 | 45/71 | `50091048c8f482f1` |
+| 16k | 16,384 | 1310.5 | +226.7% | 57.95 | +71.0% | 41.5% | 0.1 | 40/54 | `7bf6fc5d6fcffedc` |
+
+## Phase III - IQ3_XXS Final
+
+- **Date:** 2026-12-13T18:38:42+01:00
+- **Git commit:** `0291cf12757a6a7b5fe126040c1527864bf84827` (dirty) (`feature/gfx1200-optims`) — [Benchmark] Phase III Round 4: tail-skip 5/6 + tail-renorm 64k screening
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --kv nvfp4 --dense-requant q4_k+head --tail-skip 5 --tail-renorm`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1140.4 | +247.2% | 147.69 | +331.6% | 93.6% | 0.0 | 91/92 | `e9147ad15eaa6e88` |
+| 8k | 8,192 | 1347.0 | +267.0% | 144.89 | +272.2% | 94.2% | 0.0 | 91/94 | `c44c6c5e9ce1fab6` |
+| 16k | 16,384 | 1436.9 | +258.2% | 50.75 | +49.8% | 92.2% | 0.0 | 1/2 | `9e6bc29f3463575c` |
+| 32k | 32,768 | 1478.7 | +236.8% | 65.65 | +108.5% | 92.9% | 0.0 | 32/54 | `4079ea567591ed68` |
+| 64k | 65,536 | 1473.0 | +199.8% | 94.65 | +141.9% | 94.3% | 0.0 | 60/94 | `62d661dc52315f76` |
+
+## p3r5_gr_fast_64k
+
+- **Date:** 2026-12-14T20:53:04+01:00
+- **Git commit:** `760d28fc05b3d9d804fac668bc4064274b01dfce` (dirty) (`feature/gfx1200-optims`) — [Engine] fix STRATA_POLY_FOLLOW_EVERY throttling settle_swaps()/follow(0)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --kv nvfp4 --dense-requant q4_k+head --tail-skip 5 --tail-renorm`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_GR_FAST=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64k | 65,536 | 1239.4 | +152.3% | 72.80 | +86.1% | 94.4% | 0.0 | 57/85 | `8efda2797a12ad6a` |
+
+## p3r5_gr_fast0_4k
+
+- **Date:** 2026-12-14T20:55:52+01:00
+- **Git commit:** `760d28fc05b3d9d804fac668bc4064274b01dfce` (dirty) (`feature/gfx1200-optims`) — [Engine] fix STRATA_POLY_FOLLOW_EVERY throttling settle_swaps()/follow(0)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --kv nvfp4 --dense-requant q4_k+head --tail-skip 5 --tail-renorm`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_GR_FAST=0, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1531.0 | +366.1% | 165.47 | +383.5% | 96.9% | 0.0 | 91/95 | `e9147ad15eaa6e88` |
+
+## p3r5_gr_fast1_4k
+
+- **Date:** 2026-12-14T20:56:44+01:00
+- **Git commit:** `760d28fc05b3d9d804fac668bc4064274b01dfce` (dirty) (`feature/gfx1200-optims`) — [Engine] fix STRATA_POLY_FOLLOW_EVERY throttling settle_swaps()/follow(0)
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --max-context 131072 --kv q8_0 --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --kv nvfp4 --dense-requant q4_k+head --tail-skip 5 --tail-renorm`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_GR_FAST=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4k | 4,096 | 1532.0 | +366.4% | 169.11 | +394.2% | 96.9% | 0.0 | 91/93 | `e9147ad15eaa6e88` |
+
+## REAP-50pct Q2_K 16k test
+
+- **Date:** 2026-12-14T21:36:58+01:00
+- **Git commit:** `760d28fc05b3d9d804fac668bc4064274b01dfce` (dirty) (`feature/gfx1200-optims`) — [Engine] fix STRATA_POLY_FOLLOW_EVERY throttling settle_swaps()/follow(0)
+- **Model:** `Qwen4-35B-A3B-REAP-50pct-Q2_K`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/Mubit-Qwen4-35B-A3B-CodeSec-REAP-50pct.Q2_K.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/Mubit-Qwen4-35B-A3B-CodeSec-REAP-50pct.Q2_K.gguf --max-context 131072 --kv nvfp4 --dense-requant q4_k+head --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_GR_FAST=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 16k | 16,384 | 1900.9 | +373.9% | 95.87 | +183.0% | 100.0% | 0.0 | 2/10 | `b2ffec015ef52077` |
+
+## REAP-50pct Q2_K + DFlash2-Q8 16k
+
+- **Date:** 2026-12-14T21:41:08+01:00
+- **Git commit:** `760d28fc05b3d9d804fac668bc4064274b01dfce` (dirty) (`feature/gfx1200-optims`) — [Engine] fix STRATA_POLY_FOLLOW_EVERY throttling settle_swaps()/follow(0)
+- **Model:** `Qwen4-35B-A3B-REAP-50pct-Q2_K`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/Mubit-Qwen4-35B-A3B-CodeSec-REAP-50pct.Q2_K.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/Mubit-Qwen4-35B-A3B-CodeSec-REAP-50pct.Q2_K.gguf --max-context 131072 --kv nvfp4 --dense-requant q4_k+head --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --dflash2 D:/40-49 Assets/44 AI Models/Qwen4/dflash2-Qwen4-35B-A3B-Q8_0.gguf`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_GR_FAST=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 16k | 16,384 | 1894.5 | +372.3% | 88.85 | +162.2% | 100.0% | 0.0 | 27/77 | `b2ffec015ef52077` |
+
+## REAP-50pct Q2_K SuffixDrafter w8 16k
+
+- **Date:** 2026-12-14T21:55:23+01:00
+- **Git commit:** `760d28fc05b3d9d804fac668bc4064274b01dfce` (dirty) (`feature/gfx1200-optims`) — [Engine] fix STRATA_POLY_FOLLOW_EVERY throttling settle_swaps()/follow(0)
+- **Model:** `Qwen4-35B-A3B-REAP-50pct-Q2_K`
+- **GGUF:** `D:/40-49 Assets/44 AI Models/Qwen4/Mubit-Qwen4-35B-A3B-CodeSec-REAP-50pct.Q2_K.gguf`
+- **Engine:** `D:\09-AI\00-inference\00-poly-strata\gfx1200-optim\build-rocm-win\strata-poly.exe`
+- **ROCm:** `D:\AMD\ROCM\build`
+- **Max new tokens:** `128` (greedy)
+- **Args:** `--model D:/40-49 Assets/44 AI Models/Qwen4/Mubit-Qwen4-35B-A3B-CodeSec-REAP-50pct.Q2_K.gguf --max-context 131072 --kv nvfp4 --dense-requant q4_k+head --threads 8 --vram-reserve-mib 256 --ram-experts-mib -1 --vram-pool --draft-vocab 65536 --lookup 3 --window 8`
+- **Env overrides:** `STRATA_POLY_BELL_MULTI=1, STRATA_POLY_FOLLOW_EVERY=32, STRATA_POLY_FULL_GRAPH=1, STRATA_POLY_GR_FAST=1, STRATA_POLY_MOE_FUSED=1, STRATA_POLY_QSA_TOPK=1024, STRATA_QWEN4_BELL=1, STRATA_QWEN4_PLE_PREFETCH=1, STRATA_QWEN4_PLE_TRIM=1, STRATA_WDDM_MARGIN_MIB=384`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs Base | Decode (tok/s) | vs Base | VRAM Expert Hit | CPU Expert (ms/tok) | Drafts Accepted | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 16k | 16,384 | 1949.9 | +386.1% | 99.11 | +192.5% | 100.0% | 0.0 | 2/10 | `b2ffec015ef52077` |
+
