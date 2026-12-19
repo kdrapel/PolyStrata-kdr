@@ -107,3 +107,11 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
 | **32,768** | **637.7** | **20.23** | 99.8% | 313 | 77.24 | +74.1% / +39.2% | +47.0% / +19.4% | `278f3f44a72d4291` |
 
 *(All 5 output hashes from 1k to 32k are 100% bit-exact lossless matches against Round 1/2/3.)*
+
+### Round 4 Follow-up — Short-Turn Fast Path (`n >= 2`)
+
+- **Problem:** Interactive `opencode` follow-up turns adding `16–20` tokens fell through `n >= 64` to the unoptimized fallback loop (`3.1 tok/s` / `6.5 s` for 20 tokens).
+- **Fix (`engine/src/poly/nemochonk.cpp`):** Added `nemo_prompt_min_n()` (`STRATA_NEMO_PROMPT_MIN_N`, default `2`), lowering the fast GPU/CopyPool/`read_file` path from `n >= 64` to `n >= 2` (and parallel routing from `n >= 64` to `n >= 16`).
+- **20-token A/B** (`--max-context 16384 --prompt-batch 1024 --max-new 32 --threads 8 --vram-reserve-mib 384`, `STRATA_NEMO_STREAM_MIN_USES=4 STRATA_COLD_POOL=1 STRATA_WDDM_MARGIN_MIB=128`):
+  - `STRATA_NEMO_PROMPT_MIN_N=64` (old): **`1.8 tok/s`** prefill, **`13.36 tok/s`** decode, `57.5%` VRAM hit, `756` swaps, hash `92b8d260c3523340`
+  - `STRATA_NEMO_PROMPT_MIN_N=2` (new): **`27.0 tok/s`** prefill (**15.0×**), **`22.52 tok/s`** decode (**+68.6%**), `94.5%` VRAM hit, `274` swaps (**-63.8%**), hash `92b8d260c3523340` (bit-exact)

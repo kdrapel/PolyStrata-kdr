@@ -31,6 +31,15 @@ namespace strata::poly {
 namespace {
 constexpr float kMinWeightSum = 6.103515625e-5f;
 
+inline int nemo_prompt_min_n() {
+    static const int v = [] {
+        const char* s = std::getenv("STRATA_NEMO_PROMPT_MIN_N");
+        const int n = (s && *s) ? std::atoi(s) : 2;
+        return std::max(2, n);
+    }();
+    return v;
+}
+
 // ---------------------------------------------------------------- optional phase timing (STRATA_NEMO_PROFILE)
 // 0: off; 1: sync the stream at each phase boundary for clean device phase times; 2: host-side times only.
 struct NemoProfile {
@@ -781,7 +790,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
            "router and latent");
         ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
         kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
-    } else if (B.ffn == Ffn::kMoe && n >= 64 && moe_ev_ && h_prompt_log_ && h_prompt_in_ &&
+    } else if (B.ffn == Ffn::kMoe && n >= nemo_prompt_min_n() && moe_ev_ && h_prompt_log_ && h_prompt_in_ &&
                (size_t) n <= gqa_max_prompt_rows_) {
         // Prefill: queue router logits + latent_down + pinned D2H copies BEFORE the 10-15ms mixer so both host
         // transfers finish while the GPU runs GDP/attention, making moe_ev_ wait ~0 ms in moe_ffn().
@@ -1227,7 +1236,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         lin(L.gate_inp, shortcut_, rl_, n);
         ck(cudaMemcpyAsync(hlog_ptr, rl_, (size_t) n * ne * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
         lin(B.latent_down, shortcut_, latent_in_, n);
-        if (n >= 64)
+        if (n >= nemo_prompt_min_n() && h_prompt_in_ && (size_t) n <= gqa_max_prompt_rows_)
             ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "latent input");
         if (moe_ev_) ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe prompt ready");
@@ -1257,7 +1266,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         route(il, hlog_ptr + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
               ws.data() + (size_t) t * n_used_, tmp.data());
     };
-    if (workers_ && n >= 64)
+    if (workers_ && n >= 16)
         workers_->run(n, route_one);
     else
         for (int t = 0; t < n; ++t) route_one(t);
@@ -1266,7 +1275,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         nemo_prof_add(27, nemo_now_ms() - rh0);
     }
 
-    if (n >= 64) {
+    if (n >= nemo_prompt_min_n() && h_prompt_in_ && h_prompt_out_ && (size_t) n <= gqa_max_prompt_rows_) {
         // Prompt batch: uncached experts run grouped on the CPU; VRAM-resident experts and a streamed subset of
         // the hot uncached experts run on the card through the int8/WMMA grouped GEMM (gemm_iq_i8_grouped),
         // in route chunks.  The streamed experts are copied from host RAM on a copy thread into a device staging
