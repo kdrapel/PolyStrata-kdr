@@ -98,8 +98,37 @@ struct DecodeMat {
     float* y;
 };
 template <class RunOne>
-bool decode_mmvq_many(int n_in, const DecodeMat* mats, int count, const void* xq, void* stream, RunOne&& run_one) {
+bool decode_mmvq_many(int n_in, const DecodeMat* mats, int count, const void* xq, const float* xf, void* stream,
+                      RunOne&& run_one) {
     if (count < 2 || count > 8 || !xq) return false;
+    static const bool mixed_many_on = [] {
+        const char* v = std::getenv("STRATA_NEMO_MIXED_MANY");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (mixed_many_on && count <= 6 && n_in <= 4096 && (n_in % 256) == 0) {
+        nemochonk::MixedMany mm{};
+        bool all_ok = true;
+        for (int i = 0; i < count; ++i) {
+            const Dev* w = mats[i].w;
+            if (!w || !w->p || w->n_in != n_in || w->n_out <= 0 || !mats[i].y || w->scale != 1.0f) {
+                all_ok = false;
+                break;
+            }
+            const int ty = (int) w->type;
+            if (ty != 14 && ty != 13 && ty != 8 && (ty != 30 || !xf)) {
+                all_ok = false;
+                break;
+            }
+            mm.w[i] = w->p;
+            mm.y[i] = mats[i].y;
+            mm.n_out[i] = w->n_out;
+            mm.type[i] = ty;
+        }
+        if (all_ok) {
+            mm.count = count;
+            if (nemochonk::decode_mixed_many(mm, xq, xf, n_in, stream)) return true;
+        }
+    }
     static const bool q6k_many_on = [] {
         const char* v = std::getenv("STRATA_NEMO_Q6K_MANY");
         return v == nullptr || v[0] != '0';
@@ -1008,7 +1037,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_}, {&B.beta, gdp_beta_},
     };
     auto run_flt = [&](const Dev& w, float* y) { lin(w, xn_, y, 1, xq_); };
-    if (!(n == 1 && decode_mmvq_many(n_embd_, proj, 6, xq_, st_, run_flt))) {
+    if (!(n == 1 && decode_mmvq_many(n_embd_, proj, 6, xq_, xn_, st_, run_flt))) {
         lin(B.wq, xn_, gdp_q_, n, xq_);
         lin(B.wk, xn_, gdp_k_, n, xq_);
         lin(B.wv, xn_, gdp_v_, n, xq_);
@@ -1106,7 +1135,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
     };
     auto run_flt = [&](const Dev& w, float* y) { lin(w, xn_, y, 1, xq_); };
-    const bool attn_batched = n == 1 && decode_mmvq_many(n_embd_, attn_proj, 5, xq_, st_, run_flt);
+    const bool attn_batched = n == 1 && decode_mmvq_many(n_embd_, attn_proj, 5, xq_, xn_, st_, run_flt);
     if (!attn_batched) {
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
@@ -1264,25 +1293,36 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             std::fprintf(stderr, "nemo decode il=%d gpu=%d cpu=%d\n", il, nc, (int) dec_cpu_.size());
         const double g0 = pmode ? nemo_now_ms() : 0.0;
         if (nc > 0) {
+            static const bool iq3_slots_on = [] {
+                const char* v = std::getenv("STRATA_NEMO_IQ3_SLOTS");
+                return v == nullptr || v[0] != '0';
+            }();
             kernels::MmvqSlots up{}, down{};
+            nemochonk::Iq3Slots iqu{}, iqd{};
+            iqu.count = nc;
+            iqd.count = nc;
             for (int j = 0; j < nc; ++j) {
-                up.w[j] = L.slot[(size_t) cid[j]];
-                up.x[j] = xq_lat_;
-                up.y[j] = dec_hid_ + (size_t) j * (size_t) n_ff_expert_;
+                up.w[j] = iqu.w[j] = L.slot[(size_t) cid[j]];
+                up.x[j] = iqu.x[j] = xq_lat_;
+                up.y[j] = iqu.y[j] = dec_hid_ + (size_t) j * (size_t) n_ff_expert_;
             }
-            const bool one_up = nc > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, nc, latent_, n_ff_expert_, st_);
+            bool one_up = iq3_slots_on && nemochonk::decode_iq3_slots((int) L.gu_type, iqu, latent_, n_ff_expert_, st_);
+            if (!one_up)
+                one_up = nc > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, nc, latent_, n_ff_expert_, st_);
             if (!one_up)
                 for (int j = 0; j < nc; ++j)
                     kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
             nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, nc * n_ff_expert_, 16.0f, st_);
             const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
             for (int j = 0; j < nc; ++j) {
-                down.w[j] = (const uint8_t*) L.slot[(size_t) cid[j]] + L.gu2();
-                down.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) j * q8h;
-                down.y[j] = dec_out_ + (size_t) j * (size_t) latent_;
+                down.w[j] = iqd.w[j] = (const uint8_t*) L.slot[(size_t) cid[j]] + L.gu2();
+                down.x[j] = iqd.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) j * q8h;
+                down.y[j] = iqd.y[j] = dec_out_ + (size_t) j * (size_t) latent_;
             }
-            const bool one_down =
-                nc > 1 && kernels::native_mmvq_slots((int) L.d_type, down, nc, n_ff_expert_, latent_, st_);
+            bool one_down =
+                iq3_slots_on && nemochonk::decode_iq3_slots((int) L.d_type, iqd, n_ff_expert_, latent_, st_);
+            if (!one_down)
+                one_down = nc > 1 && kernels::native_mmvq_slots((int) L.d_type, down, nc, n_ff_expert_, latent_, st_);
             if (!one_down)
                 for (int j = 0; j < nc; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,

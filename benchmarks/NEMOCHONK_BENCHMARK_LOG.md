@@ -145,3 +145,32 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
     - Realistic C# code-review A/B (`290` prompt, `256` gen, non-MTP live profile, `4.5–4.7 GiB` held by other programs):
       - `DECODE_PROMOTE=0`: `26.5 tok/s` prefill, **`10.00 tok/s`** decode, `81.8%` VRAM hit, `2,323` async swaps, `54.75 s` wall.
       - `DECODE_PROMOTE=1`: `28.7 tok/s` prefill, **`15.22 tok/s`** decode (**+52.2%**), **`90.5%`** VRAM hit (+8.7 pts), **`876`** async swaps (**-62.3%**), **`44.73 s`** wall (-10.0 s).
+
+---
+
+## Round 6 — GPU Kernel Bandwidth Attack (`IQ3_XXS`/`IQ3_S`/`IQ2_S` Slots + Fused `gdp_proj` & `Q6_K`)
+
+**Goal:** Attack the two largest GPU decode bottlenecks (`gdp_proj` ~12 ms/tok and `gpu_launch` MoE routed experts ~10.5 ms/tok) with custom RDNA4 `gfx1200` Wave32 DPP + LDS kernels, strictly lossless (bit-exact or 1-ULP FP32 reduction order).
+
+### Changes (`engine/src/poly/nemochonk_kernels.{hpp,cu}`, `engine/src/poly/nemochonk.cpp`, 0-byte diff on upstream Strata core)
+1. **RDNA4 Wave32 DPP + LDS routed-expert slots (`STRATA_NEMO_IQ3_SLOTS=1`, default `1`):**
+   - `decode_iq3_up_slots_kernel<18|21>` (`n_in=768`, 8 lanes/row = 4 rows/wave32, 16 rows/block = 100% wave utilization, LDS `iq3xxs_grid`/`iq3s_grid` + `ksigns_iq2xs` + `sx[24]`, 3-step DPP + `sudot4`) — covers **100%** of `ffn_up_exps` (24 `IQ3_XXS` + 4 `IQ3_S`).
+   - `decode_iq3_down_slots_kernel<18|21>` + `decode_iq2s_down_slots_kernel` (`n_in=4096`, 32 lanes/row, 4 rows/block, LDS grid + `sx[128]`, 5-step DPP + `sudot4`) — covers **82%** of `ffn_down_exps` (12 `IQ3_S` + 8 `IQ2_S` + 3 `IQ3_XXS`).
+2. **Fused mixed-quant `gdp_proj` / `attn_proj` + optimized `Q6_K` (`STRATA_NEMO_MIXED_MANY=1`, default `1`):**
+   - `decode_mixed_many_kernel`: executes `Q6_K` (14), `Q5_K` (13), `Q8_0` (8), and `BF16` (30) in **1 kernel launch per layer** (eliminating ~96–110 launches/token across 32 GDP + 8 Attention layers).
+   - Optimized `Q6_K` inner loop (`nemo_q6k_row_acc`): single 64-bit `scales` load (4 byte loads → 1) + factored `d` out of the 4 FMAs + alignment-safe `nemo_ld32u`/`nemo_ld64u`.
+
+### Measured Results (`gfx1200` RX 9060 XT 16 GB, `NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf`)
+- **GPU-synced profile (`STRATA_NEMO_PROFILE=1 --no-graphs`, `tokens_1024.txt`, `--window 1 --max-new 32`):**
+  - Baseline (`IQ3_SLOTS=0`, old `Q6K_V2`, `MIXED_MANY=0`): `gpu_launch = 10.49 ms/tok` (`0.2622 ms/layer`), `gdp_proj = 11.95 ms/tok`, hash `37724c24d3ad1c15`.
+  - + `IQ3_XXS`/`IQ3_S`: `gpu_launch = 8.68 ms/tok` (**-1.81 ms/tok**), hash `37724c24d3ad1c15` (100% bit-exact).
+  - + `IQ2_S`: `gpu_launch = 8.04 ms/tok` (**-2.45 ms/tok, -23.4%**), hash `37724c24d3ad1c15` (100% bit-exact).
+  - + `MIXED_MANY=1` + optimized `Q6_K`: `gpu_launch = 7.91 ms/tok`, `gdp_proj = 11.74 ms/tok`, `layer_host = 50.58 ms/tok` (down from `52.57 ms/tok`), hash `37724c24d3ad1c15` (100% bit-exact).
+- **Unprofiled `--window 1` decode (`tokens_1024.txt`, `max-new 64`, `98.5%` VRAM hit):**
+  - Baseline (`IQ3=0, MIXED=0`): **`24.22 tok/s`** (`41.29 ms/tok`)
+  - `IQ3=1, MIXED=0` (+ optimized `Q6_K`): **`26.87 tok/s`** (`37.22 ms/tok`, **+10.9%**, hash `eb9ed4019583d2f3`)
+  - `IQ3=1, MIXED=1`: **`27.91 tok/s`** (`35.83 ms/tok`, **+15.2%, -5.46 ms/tok**, hash `eb9ed4019583d2f3` — 100% bit-exact)
+- **Realistic C# code-review/refactor A/B (`tokens_realistic.txt`, `290` prompt, `256` gen, non-MTP 64k `--window 4 --lookup 3` live profile, `~1.5 GiB` held by other programs):**
+  - R5 baseline (`IQ3=0, MIXED=0`): `31.1 tok/s` prefill, **`11.69 tok/s`** decode (`89.1%` VRAM hit, `649` swaps, `16/58` lookup, `51.90 s` wall).
+  - R6 kernels (`IQ3=1, MIXED=1`): `31.7 tok/s` prefill, **`13.50 tok/s`** decode (**+15.5%**, `88.9%` VRAM hit, `570` swaps, `8/24` lookup, `48.38 s` wall).
+  - Determinism/parity on `tokens_realistic.txt` (`--window 1`): `IQ3=1, MIXED=0` is **100% token-identical** to baseline; `MIXED=1` matches 11/11 tokens (`## Step 1: Identify the Bugs\n### `) then takes a valid near-tie heading (`Step 1.1` vs `Thread-Safety`) from 16-lane vs 32-lane FP32 reduction order.

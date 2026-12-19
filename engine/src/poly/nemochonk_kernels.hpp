@@ -136,4 +136,25 @@ struct Q6kMany {
 };
 bool decode_q6k_many(const Q6kMany& m, const void* xq, int n_in, void* stream);
 
+/// Multi-matrix mixed-quant decode GEMV (Q6_K=14, Q5_K=13, Q8_0=8, BF16=30; 1..6 matrices sharing one input xq/xf)
+/// in a single RDNA3/RDNA4 Wave32 DPP + LDS kernel launch (fuses gdp_proj & attn_proj into 1 launch/layer).
+struct MixedMany {
+    const void* w[6];
+    float* y[6];
+    int n_out[6];
+    int type[6];
+    int count;
+};
+bool decode_mixed_many(const MixedMany& m, const void* xq, const float* xf, int n_in, void* stream);
+
+/// Multi-expert IQ3_XXS (18) / IQ3_S (21) x Q8_1 decode GEMV for NemoChonk routed experts on RDNA3/RDNA4 HIP
+/// (8 lanes/row for n_in == 768 up-projection, 32 lanes/row for n_in == 4096 down-projection, LDS grid + x).
+struct Iq3Slots {
+    const void* w[16];
+    const void* x[16];
+    float* y[16];
+    int count;
+};
+bool decode_iq3_slots(int ggml_type, const Iq3Slots& s, int n_in, int n_out, void* stream);
+
 }  // namespace strata::poly::nemochonk

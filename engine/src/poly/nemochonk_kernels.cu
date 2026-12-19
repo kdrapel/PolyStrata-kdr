@@ -3,6 +3,11 @@
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1571,6 +1576,157 @@ __device__ __forceinline__ int nemo_q6k_pack4(uint32_t lo, uint32_t hi) {
     return (int) ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
 }
 
+__device__ __forceinline__ uint32_t nemo_ld32u(const uint8_t* p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+__device__ __forceinline__ uint64_t nemo_ld64u(const uint8_t* p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+__device__ __forceinline__ float nemo_q6k_row_acc(const uint8_t* __restrict__ wr, const NemoQ81* __restrict__ sx,
+                                                  int nsb, int tid16) {
+    constexpr int BB_Q6K = 210;
+    const int n = tid16 >> 3;
+    const int l = (tid16 & 7) * 4;
+    const int ql_a_off = n * 64 + l;
+    const int ql_b_off = ql_a_off + 32;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_shift = (l >> 4) * 8;
+    const int xi = l >> 2;
+    const int xb_base = n * 4;
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+        const uint32_t qla = nemo_ld32u(b + ql_a_off);
+        const uint32_t qlb = nemo_ld32u(b + ql_b_off);
+        const uint32_t qhv = nemo_ld32u(b + qh_off);
+        const uint64_t sc64 = nemo_ld64u(b + 192 + n * 8) >> sc_shift;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const int sc0 = (int) (int8_t) (sc64 & 0xffu);
+        const int sc1 = (int) (int8_t) ((sc64 >> 16) & 0xffu);
+        const int sc2 = (int) (int8_t) ((sc64 >> 32) & 0xffu);
+        const int sc3 = (int) (int8_t) ((sc64 >> 48) & 0xffu);
+        const int w0 = nemo_q6k_pack4(qla & 0x0f0f0f0fu, (qhv & 0x03030303u) << 4);
+        const int w1 = nemo_q6k_pack4(qlb & 0x0f0f0f0fu, ((qhv >> 2) & 0x03030303u) << 4);
+        const int w2 = nemo_q6k_pack4((qla >> 4) & 0x0f0f0f0fu, ((qhv >> 4) & 0x03030303u) << 4);
+        const int w3 = nemo_q6k_pack4((qlb >> 4) & 0x0f0f0f0fu, ((qhv >> 6) & 0x03030303u) << 4);
+        const NemoQ81* xb0 = sx + sb * 8 + xb_base;
+        const int q0 = reinterpret_cast<const int*>(xb0[0].qs)[xi];
+        const int q1 = reinterpret_cast<const int*>(xb0[1].qs)[xi];
+        const int q2 = reinterpret_cast<const int*>(xb0[2].qs)[xi];
+        const int q3 = reinterpret_cast<const int*>(xb0[3].qs)[xi];
+        const int s0 = nemo_dot4_s8(w0, q0, 0);
+        const int s1 = nemo_dot4_s8(w1, q1, 0);
+        const int s2 = nemo_dot4_s8(w2, q2, 0);
+        const int s3 = nemo_dot4_s8(w3, q3, 0);
+        float sb_acc = (float) (sc0 * s0) * __low2float(xb0[0].ds);
+        sb_acc = fmaf((float) (sc1 * s1), __low2float(xb0[1].ds), sb_acc);
+        sb_acc = fmaf((float) (sc2 * s2), __low2float(xb0[2].ds), sb_acc);
+        sb_acc = fmaf((float) (sc3 * s3), __low2float(xb0[3].ds), sb_acc);
+        acc = fmaf(d, sb_acc, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ void nemo_q5k_sc_min(int is, const uint8_t* s, int& sc, int& mn) {
+    if (is < 4) {
+        sc = (int) (s[is] & 63u);
+        mn = (int) (s[is + 4] & 63u);
+    } else {
+        sc = (int) ((s[is + 4] & 0xFu) | ((s[is - 4] >> 6) << 4));
+        mn = (int) ((s[is + 4] >> 4) | ((s[is] >> 6) << 4));
+    }
+}
+
+__device__ __forceinline__ float nemo_q5k_row_acc(const uint8_t* __restrict__ wr, const NemoQ81* __restrict__ sx,
+                                                  int nsb, int tid16) {
+    constexpr int BB_Q5K = 176;
+    const int g4 = tid16 >> 2;
+    const int l4 = (tid16 & 3) * 8;
+    const int is0 = 2 * g4;
+    const int is1 = is0 + 1;
+    const int sh0 = 2 * g4;
+    const int sh1 = sh0 + 1;
+    const int xi = l4 >> 2;
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB_Q5K;
+        const __half2 dm = *reinterpret_cast<const __half2*>(b);
+        const float d = __low2float(dm);
+        const float dmin = __high2float(dm);
+        int sc0, m0, sc1, m1;
+        nemo_q5k_sc_min(is0, b + 4, sc0, m0);
+        nemo_q5k_sc_min(is1, b + 4, sc1, m1);
+        const uint32_t ql0 = nemo_ld32u(b + 48 + g4 * 32 + l4);
+        const uint32_t ql1 = nemo_ld32u(b + 48 + g4 * 32 + l4 + 4);
+        const uint32_t qh0 = nemo_ld32u(b + 16 + l4);
+        const uint32_t qh1 = nemo_ld32u(b + 16 + l4 + 4);
+        const int w0_lo = (int) ((ql0 & 0x0f0f0f0fu) | (((qh0 >> sh0) & 0x01010101u) << 4));
+        const int w1_lo = (int) ((ql1 & 0x0f0f0f0fu) | (((qh1 >> sh0) & 0x01010101u) << 4));
+        const int w0_hi = (int) (((ql0 >> 4) & 0x0f0f0f0fu) | (((qh0 >> sh1) & 0x01010101u) << 4));
+        const int w1_hi = (int) (((ql1 >> 4) & 0x0f0f0f0fu) | (((qh1 >> sh1) & 0x01010101u) << 4));
+        const NemoQ81* xlo = sx + sb * 8 + is0;
+        const NemoQ81* xhi = sx + sb * 8 + is1;
+        const int* qlo = reinterpret_cast<const int*>(xlo->qs) + xi;
+        const int* qhi = reinterpret_cast<const int*>(xhi->qs) + xi;
+        const int slo = nemo_dot4_s8(w1_lo, qlo[1], nemo_dot4_s8(w0_lo, qlo[0], 0));
+        const int shi = nemo_dot4_s8(w1_hi, qhi[1], nemo_dot4_s8(w0_hi, qhi[0], 0));
+        float sb_acc = (float) (sc0 * slo) * __low2float(xlo->ds);
+        sb_acc = fmaf((float) (sc1 * shi), __low2float(xhi->ds), sb_acc);
+        acc = fmaf(d, sb_acc, acc);
+        if (l4 == 0) {
+            const float m_acc = fmaf((float) m0, __high2float(xlo->ds), (float) m1 * __high2float(xhi->ds));
+            acc = fmaf(-dmin, m_acc, acc);
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float nemo_q80_row_acc(const uint8_t* __restrict__ wr, const NemoQ81* __restrict__ sx,
+                                                  int nb, int tid16) {
+    constexpr int BB_Q80 = 34;
+    float acc = 0.0f;
+    for (int blk = tid16; blk < nb; blk += 16) {
+        const uint8_t* b = wr + (size_t) blk * BB_Q80;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b));
+        const int* q = reinterpret_cast<const int*>(sx[blk].qs);
+        int s = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int w = (int) nemo_ld32u(b + 2 + i * 4);
+            s = nemo_dot4_s8(w, q[i], s);
+        }
+        acc = fmaf(d * __low2float(sx[blk].ds), (float) s, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float nemo_bf16_row_acc(const uint8_t* __restrict__ wr, const float* __restrict__ xf,
+                                                   int n_in, int tid16) {
+    const uint16_t* wp = reinterpret_cast<const uint16_t*>(wr);
+    float acc = 0.0f;
+    for (int i = tid16 * 4; i < n_in; i += 64) {
+        const uint64_t raw = nemo_ld64u(reinterpret_cast<const uint8_t*>(wp + i));
+        const float4 xv = *reinterpret_cast<const float4*>(xf + i);
+        const float w0 = __uint_as_float((uint32_t) (raw & 0xffffu) << 16);
+        const float w1 = __uint_as_float((uint32_t) ((raw >> 16) & 0xffffu) << 16);
+        const float w2 = __uint_as_float((uint32_t) ((raw >> 32) & 0xffffu) << 16);
+        const float w3 = __uint_as_float((uint32_t) ((raw >> 48) & 0xffffu) << 16);
+        acc = fmaf(w0, xv.x, acc);
+        acc = fmaf(w1, xv.y, acc);
+        acc = fmaf(w2, xv.z, acc);
+        acc = fmaf(w3, xv.w, acc);
+    }
+    return acc;
+}
+
 // 16 lanes/row (2 rows/wave32, 4 waves = 8 rows/block) + LDS-cached Q8_1 input x:
 // reads every byte of Q6_K ql (128 B) and qh (64 B) ONCE with zero redundant loads across lanes.
 __global__ void __launch_bounds__(128) decode_q6k_many_v2_kernel(Q6kManyDev m, const NemoQ81* __restrict__ x, int n_in) {
@@ -1589,52 +1745,52 @@ __global__ void __launch_bounds__(128) decode_q6k_many_v2_kernel(Q6kManyDev m, c
     for (int k = 1; k < 6; ++k)
         if (k < m.count && g >= m.first[k]) mi = k;
     const int row = g - m.first[mi];
-    const uint8_t* w = m.w[mi];
-    float* y = m.y[mi];
-    constexpr int QK = 256;
-    constexpr int BB_Q6K = 210;
-    const int nsb = n_in / QK;
-    const int n = tid16 >> 3;
-    const int l = (tid16 & 7) * 4;
-    const int ql_a_off = n * 64 + l;
-    const int ql_b_off = ql_a_off + 32;
-    const int qh_off = 128 + n * 32 + l;
-    const int sc_off = 192 + n * 8 + (l >> 4);
-    const int xi = l >> 2;
-    const int xb_base = n * 4;
+    const int nsb = n_in >> 8;
+    const uint8_t* wr = m.w[mi] + (size_t) row * (size_t) nsb * 210u;
+    const float v = nemo_wsum16_dpp(nemo_q6k_row_acc(wr, sx, nsb, tid16));
+    if (tid16 == 0) m.y[mi][row] = v;
+}
+
+struct MixedManyDev {
+    const uint8_t* w[6];
+    float* y[6];
+    int first[7];
+    int type[6];
+    int count;
+};
+
+__global__ void __launch_bounds__(128)
+    decode_mixed_many_kernel(MixedManyDev m, const NemoQ81* __restrict__ x, const float* __restrict__ xf, int n_in) {
+    __shared__ NemoQ81 sx[128];
+    const int tid = threadIdx.x;
+    const int nb = n_in >> 5;
+    if (tid < nb) sx[tid] = x[tid];
+    __syncthreads();
+
+    const int sub = tid >> 4;
+    const int tid16 = tid & 15;
+    const int g = blockIdx.x * 8 + sub;
+    if (g >= m.first[m.count]) return;
+    int mi = 0;
+#pragma unroll
+    for (int k = 1; k < 6; ++k)
+        if (k < m.count && g >= m.first[k]) mi = k;
+    const int row = g - m.first[mi];
+    const int ty = m.type[mi];
     float acc = 0.0f;
-    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
-#pragma unroll 4
-    for (int sb = 0; sb < nsb; ++sb) {
-        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
-        const uint32_t qla = *reinterpret_cast<const uint32_t*>(b + ql_a_off);
-        const uint32_t qlb = *reinterpret_cast<const uint32_t*>(b + ql_b_off);
-        const uint32_t qhv = *reinterpret_cast<const uint32_t*>(b + qh_off);
-        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
-        const int sc0 = (int) (int8_t) b[sc_off];
-        const int sc1 = (int) (int8_t) b[sc_off + 2];
-        const int sc2 = (int) (int8_t) b[sc_off + 4];
-        const int sc3 = (int) (int8_t) b[sc_off + 6];
-        const int w0 = nemo_q6k_pack4(qla & 0x0f0f0f0fu, (qhv & 0x03030303u) << 4);
-        const int w1 = nemo_q6k_pack4(qlb & 0x0f0f0f0fu, ((qhv >> 2) & 0x03030303u) << 4);
-        const int w2 = nemo_q6k_pack4((qla >> 4) & 0x0f0f0f0fu, ((qhv >> 4) & 0x03030303u) << 4);
-        const int w3 = nemo_q6k_pack4((qlb >> 4) & 0x0f0f0f0fu, ((qhv >> 6) & 0x03030303u) << 4);
-        const NemoQ81* xb0 = sx + sb * 8 + xb_base;
-        const int q0 = reinterpret_cast<const int*>(xb0[0].qs)[xi];
-        const int q1 = reinterpret_cast<const int*>(xb0[1].qs)[xi];
-        const int q2 = reinterpret_cast<const int*>(xb0[2].qs)[xi];
-        const int q3 = reinterpret_cast<const int*>(xb0[3].qs)[xi];
-        const int s0 = nemo_dot4_s8(w0, q0, 0);
-        const int s1 = nemo_dot4_s8(w1, q1, 0);
-        const int s2 = nemo_dot4_s8(w2, q2, 0);
-        const int s3 = nemo_dot4_s8(w3, q3, 0);
-        acc = fmaf(d * (float) sc0 * __low2float(xb0[0].ds), (float) s0, acc);
-        acc = fmaf(d * (float) sc1 * __low2float(xb0[1].ds), (float) s1, acc);
-        acc = fmaf(d * (float) sc2 * __low2float(xb0[2].ds), (float) s2, acc);
-        acc = fmaf(d * (float) sc3 * __low2float(xb0[3].ds), (float) s3, acc);
+    if (ty == 14) {
+        const int nsb = n_in >> 8;
+        acc = nemo_q6k_row_acc(m.w[mi] + (size_t) row * (size_t) nsb * 210u, sx, nsb, tid16);
+    } else if (ty == 13) {
+        const int nsb = n_in >> 8;
+        acc = nemo_q5k_row_acc(m.w[mi] + (size_t) row * (size_t) nsb * 176u, sx, nsb, tid16);
+    } else if (ty == 8) {
+        acc = nemo_q80_row_acc(m.w[mi] + (size_t) row * (size_t) nb * 34u, sx, nb, tid16);
+    } else if (ty == 30) {
+        acc = nemo_bf16_row_acc(m.w[mi] + (size_t) row * (size_t) n_in * 2u, xf, n_in, tid16);
     }
     const float v = nemo_wsum16_dpp(acc);
-    if (tid16 == 0) y[row] = v;
+    if (tid16 == 0) m.y[mi][row] = v;
 }
 
 }  // namespace
@@ -1670,6 +1826,272 @@ bool decode_q6k_many(const Q6kMany& m, const void* xq, int n_in, void* stream) {
     return true;
 #else
     (void) m, (void) xq, (void) n_in, (void) stream;
+    return false;
+#endif
+}
+
+bool decode_mixed_many(const MixedMany& m, const void* xq, const float* xf, int n_in, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (m.count < 1 || m.count > 6 || !xq || n_in <= 0 || n_in > 4096 || (n_in % 256) != 0) return false;
+    MixedManyDev d{};
+    d.count = m.count;
+    int total = 0;
+    for (int i = 0; i < m.count; ++i) {
+        const int ty = m.type[i];
+        if (!m.w[i] || !m.y[i] || m.n_out[i] <= 0) return false;
+        if (ty != 14 && ty != 13 && ty != 8 && ty != 30) return false;
+        if (ty == 30 && !xf) return false;
+        d.w[i] = static_cast<const uint8_t*>(m.w[i]);
+        d.y[i] = m.y[i];
+        d.type[i] = ty;
+        d.first[i] = total;
+        total += m.n_out[i];
+    }
+    d.first[m.count] = total;
+    const unsigned blocks = (unsigned) ((total + 7) / 8);
+    decode_mixed_many_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        d, static_cast<const NemoQ81*>(xq), xf, n_in);
+    check_launch("decode_mixed_many");
+    return true;
+#else
+    (void) m, (void) xq, (void) xf, (void) n_in, (void) stream;
+    return false;
+#endif
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+__device__ __forceinline__ float nemo_wsum8_dpp(float v) {
+#define NEMO_DPP8(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += NEMO_DPP8(v, 0x161);
+    v += NEMO_DPP8(v, 0x162);
+    v += NEMO_DPP8(v, 0x164);
+#undef NEMO_DPP8
+    return v;
+}
+
+__device__ __forceinline__ int nemo_neg_by_signbits4(uint32_t g, uint32_t nib) {
+    const uint32_t b = __umul24(nib & 0xFu, 0x204081u) & 0x01010101u;
+    const uint32_t m = (b << 8) - b;
+    return (int) ((g ^ m) + b);
+}
+
+struct Iq3SlotsDev {
+    const uint8_t* w[16];
+    const NemoQ81* x[16];
+    float* y[16];
+};
+
+// Up-projection (n_in == 768 = 3 superblocks): 8 lanes/row (4 rows/wave32, 16 rows/block) -> 100% wave utilization.
+template <int TYPE>
+__global__ void __launch_bounds__(128) decode_iq3_up_slots_kernel(Iq3SlotsDev s, int n_out) {
+    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : 512];
+    __shared__ uint8_t s_ksigns[TYPE == 18 ? 128 : 1];
+    __shared__ NemoQ81 sx[24];
+    const int tid = threadIdx.x;
+    const int slot = blockIdx.y;
+    if constexpr (TYPE == 18) {
+        s_grid[tid] = iq3xxs_grid[tid];
+        s_grid[tid + 128] = iq3xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else {
+        for (int i = tid; i < 512; i += 128) s_grid[i] = iq3s_grid[i];
+    }
+    if (tid < 24) sx[tid] = s.x[slot][tid];
+    __syncthreads();
+
+    const int row = blockIdx.x * 16 + (tid >> 3);
+    if (row >= n_out) return;
+    const int j = tid & 7;
+    constexpr int BB = (TYPE == 18) ? 98 : 110;
+    const uint8_t* wr = s.w[slot] + (size_t) row * 3u * BB;
+    float acc = 0.0f;
+#pragma unroll
+    for (int sb = 0; sb < 3; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB;
+        const int* q = reinterpret_cast<const int*>(sx[sb * 8 + j].qs);
+        const float d8 = __low2float(sx[sb * 8 + j].ds);
+        if constexpr (TYPE == 18) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.25f;
+            const uint32_t aux32 = nemo_ld32u(b + 66 + 4 * j);
+            const float sc = d * (float) (2u * (aux32 >> 28) + 1u);
+            const uint8_t* qs = b + 2 + 8 * j;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+                const int w0 = nemo_neg_by_signbits4(s_grid[qs[2 * l]], sg & 0xFu);
+                const int w1 = nemo_neg_by_signbits4(s_grid[qs[2 * l + 1]], (sg >> 4) & 0xFu);
+                sumi = nemo_dot4_s8(w0, q[2 * l], sumi);
+                sumi = nemo_dot4_s8(w1, q[2 * l + 1], sumi);
+            }
+            acc = fmaf(sc * d8, (float) sumi, acc);
+        } else {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b));
+            const int sc_i = (b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xFu;
+            const float sc = d * (float) (1 + 2 * sc_i);
+            const int qh = b[66 + j];
+            const uint8_t* qs = b + 2 + 8 * j;
+            const uint8_t* sgp = b + 74 + 4 * j;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sg = sgp[l];
+                const uint32_t g0 = s_grid[qs[2 * l] | ((qh << (8 - 2 * l)) & 0x100)];
+                const uint32_t g1 = s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 0x100)];
+                const int w0 = nemo_neg_by_signbits4(g0, sg & 0xFu);
+                const int w1 = nemo_neg_by_signbits4(g1, (sg >> 4) & 0xFu);
+                sumi = nemo_dot4_s8(w0, q[2 * l], sumi);
+                sumi = nemo_dot4_s8(w1, q[2 * l + 1], sumi);
+            }
+            acc = fmaf(sc * d8, (float) sumi, acc);
+        }
+    }
+    const float v = nemo_wsum8_dpp(acc);
+    if (j == 0) s.y[slot][row] = v;
+}
+
+// Down-projection (n_in == 4096 = 16 superblocks): 32 lanes/row (4 rows/block) + LDS grid + LDS x.
+template <int TYPE>
+__global__ void __launch_bounds__(128) decode_iq3_down_slots_kernel(Iq3SlotsDev s, int n_out) {
+    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : 512];
+    __shared__ uint8_t s_ksigns[TYPE == 18 ? 128 : 1];
+    __shared__ NemoQ81 sx[128];
+    const int tid = threadIdx.x;
+    const int slot = blockIdx.y;
+    if constexpr (TYPE == 18) {
+        s_grid[tid] = iq3xxs_grid[tid];
+        s_grid[tid + 128] = iq3xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else {
+        for (int i = tid; i < 512; i += 128) s_grid[i] = iq3s_grid[i];
+    }
+    sx[tid] = s.x[slot][tid];
+    __syncthreads();
+
+    const int row = blockIdx.x * 4 + (tid >> 5);
+    if (row >= n_out) return;
+    const int lane = tid & 31;
+    const int j = lane >> 2;
+    const int l = lane & 3;
+    constexpr int BB = (TYPE == 18) ? 98 : 110;
+    const uint8_t* wr = s.w[slot] + (size_t) row * 16u * BB;
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int sb = 0; sb < 16; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB;
+        const int* q = reinterpret_cast<const int*>(sx[sb * 8 + j].qs) + 2 * l;
+        const float d8 = __low2float(sx[sb * 8 + j].ds);
+        if constexpr (TYPE == 18) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.25f;
+            const uint32_t aux32 = nemo_ld32u(b + 66 + 4 * j);
+            const float sc = d * (float) (2u * (aux32 >> 28) + 1u);
+            const uint32_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+            const uint8_t* qs = b + 2 + 8 * j + 2 * l;
+            const int w0 = nemo_neg_by_signbits4(s_grid[qs[0]], sg & 0xFu);
+            const int w1 = nemo_neg_by_signbits4(s_grid[qs[1]], (sg >> 4) & 0xFu);
+            int sumi = nemo_dot4_s8(w0, q[0], 0);
+            sumi = nemo_dot4_s8(w1, q[1], sumi);
+            acc = fmaf(sc * d8, (float) sumi, acc);
+        } else {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b));
+            const int sc_i = (b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xFu;
+            const float sc = d * (float) (1 + 2 * sc_i);
+            const int qh = b[66 + j];
+            const uint8_t* qs = b + 2 + 8 * j + 2 * l;
+            const uint32_t sg = b[74 + 4 * j + l];
+            const uint32_t g0 = s_grid[qs[0] | ((qh << (8 - 2 * l)) & 0x100)];
+            const uint32_t g1 = s_grid[qs[1] | ((qh << (7 - 2 * l)) & 0x100)];
+            const int w0 = nemo_neg_by_signbits4(g0, sg & 0xFu);
+            const int w1 = nemo_neg_by_signbits4(g1, (sg >> 4) & 0xFu);
+            int sumi = nemo_dot4_s8(w0, q[0], 0);
+            sumi = nemo_dot4_s8(w1, q[1], sumi);
+            acc = fmaf(sc * d8, (float) sumi, acc);
+        }
+    }
+    const float v = nemo_wsum32_dpp(acc);
+    if (lane == 0) s.y[slot][row] = v;
+}
+
+// Down-projection for IQ2_S (type 22, 82 B/superblock, n_in == 4096 = 16 superblocks):
+// 32 lanes/row (4 rows/block) + LDS iq2s_grid (8 KB) + LDS x (4.5 KB).
+__global__ void __launch_bounds__(128) decode_iq2s_down_slots_kernel(Iq3SlotsDev s, int n_out) {
+    __shared__ uint64_t s_grid2[1024];
+    __shared__ NemoQ81 sx[128];
+    const int tid = threadIdx.x;
+    const int slot = blockIdx.y;
+#pragma unroll
+    for (int i = tid; i < 1024; i += 128) s_grid2[i] = iq2s_grid[i];
+    sx[tid] = s.x[slot][tid];
+    __syncthreads();
+
+    const int row = blockIdx.x * 4 + (tid >> 5);
+    if (row >= n_out) return;
+    const int lane = tid & 31;
+    const int j = lane >> 2;
+    const int l = lane & 3;
+    constexpr int BB = 82;
+    const uint8_t* wr = s.w[slot] + (size_t) row * 16u * BB;
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int sb = 0; sb < 16; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB;
+        const int* q = reinterpret_cast<const int*>(sx[sb * 8 + j].qs) + 2 * l;
+        const float d8 = __low2float(sx[sb * 8 + j].ds);
+        const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.125f;
+        const uint8_t sc_byte = b[74 + j];
+        const int sc_i = (l >= 2) ? (sc_byte >> 4) : (sc_byte & 0xFu);
+        const float sc = d * (float) (1 + 2 * sc_i);
+        const int idx = (int) b[2 + 4 * j + l] | (((int) b[66 + j] << (8 - 2 * l)) & 0x300);
+        const uint64_t g = s_grid2[idx];
+        const uint32_t sg = b[34 + 4 * j + l];
+        const int w0 = nemo_neg_by_signbits4((uint32_t) g, sg & 0xFu);
+        const int w1 = nemo_neg_by_signbits4((uint32_t) (g >> 32), (sg >> 4) & 0xFu);
+        int sumi = nemo_dot4_s8(w0, q[0], 0);
+        sumi = nemo_dot4_s8(w1, q[1], sumi);
+        acc = fmaf(sc * d8, (float) sumi, acc);
+    }
+    const float v = nemo_wsum32_dpp(acc);
+    if (lane == 0) s.y[slot][row] = v;
+}
+
+}  // namespace
+#endif
+
+bool decode_iq3_slots(int ggml_type, const Iq3Slots& s, int n_in, int n_out, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if ((ggml_type != 18 && ggml_type != 21 && ggml_type != 22) || s.count < 1 || s.count > 16 || n_out <= 0)
+        return false;
+    if (n_in != 768 && n_in != 4096) return false;
+    if (ggml_type == 22 && n_in != 4096) return false;
+    Iq3SlotsDev d{};
+    for (int i = 0; i < s.count; ++i) {
+        if (!s.w[i] || !s.x[i] || !s.y[i]) return false;
+        d.w[i] = static_cast<const uint8_t*>(s.w[i]);
+        d.x[i] = static_cast<const NemoQ81*>(s.x[i]);
+        d.y[i] = s.y[i];
+    }
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (n_in == 768) {
+        dim3 grid((unsigned) ((n_out + 15) / 16), (unsigned) s.count);
+        if (ggml_type == 18)
+            decode_iq3_up_slots_kernel<18><<<grid, 128, 0, st>>>(d, n_out);
+        else
+            decode_iq3_up_slots_kernel<21><<<grid, 128, 0, st>>>(d, n_out);
+    } else {
+        dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) s.count);
+        if (ggml_type == 18)
+            decode_iq3_down_slots_kernel<18><<<grid, 128, 0, st>>>(d, n_out);
+        else if (ggml_type == 21)
+            decode_iq3_down_slots_kernel<21><<<grid, 128, 0, st>>>(d, n_out);
+        else
+            decode_iq2s_down_slots_kernel<<<grid, 128, 0, st>>>(d, n_out);
+    }
+    check_launch("decode_iq3_slots");
+    return true;
+#else
+    (void) ggml_type, (void) s, (void) n_in, (void) n_out, (void) stream;
     return false;
 #endif
 }
