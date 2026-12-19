@@ -56,3 +56,26 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
 | 32k | 32,768 | **366.3** | — | **14.53** | — | 3,864 (8.7 GiB) | 99.4% | 1,633 | 16.3 | 116.97 | `278f3f44a72d4291` |
 
 *(8k triggered 2 live VRAM pressure guard shrinks: `arena 8640 → 8384 MiB`; 16k triggered 3: `arena 8512 → 8320 MiB`; 32k triggered 3: `arena 8000 → 7296 MiB`.)*
+
+## Phase 1 - Round 3 (Lossless Milestone Sweep: 1k / 4k / 8k / 16k / 32k)
+
+- **Date:** 2026-12-19T13:04:23+01:00
+- **Git commit:** `fc3725cb0621ca3dfb253ff470e435a20ce48447` (`feature/gfx1200-optims`) — `[Engine] nemochonk: D2D prompt expert promotion, ReadFile staging, Wave32 Q6_K batched decode, and pre-mixer prefill overlap`
+- **Engine:** `build-rocm-win/strata-poly.exe`
+- **Changes (100% lossless, bit-exact across all 5 lengths):**
+  1. **D2D prompt expert promotion (`STRATA_NEMO_PROMOTE=1`):** promotes hottest streamed experts in `gqa_stage_` directly into coldest resident `L.slot` entries of the same layer via stream-ordered `cudaMemcpyDeviceToDevice` (~8 µs/expert, 0 PCIe/disk I/O), cutting decode swaps by 73–80%.
+  2. **Hot-RAM + Win32 `ReadFile` staging (`STRATA_NEMO_READFILE=1`):** `copy_thr` checks `pool_has()` first, then reads cold misses via `read_file()` directly into the pinned host bounce buffer instead of 4 KB mmap faults.
+  3. **RDNA3/4 Wave32 DPP + `sudot4` multi-matrix `Q6_K` decode (`STRATA_NEMO_Q6K_MANY=1`):** fuses `Q6_K` projections and `Q8_0` projections by type across all 40 layers (unlocking `store_f16_3_decode` on all 8 attention layers).
+  4. **Pre-mixer prefill overlap + pinned `h_prompt_log_`:** queues prompt router + `latent_down` + pinned D2H copies before GDP/attention in `layer_head()`.
+- **Args:** `--model "D:\40-49 Assets\44 AI Models\Mistral5\NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf" --max-context 16384 (20480 for 16k, 36864 for 32k) --max-new 128 --threads 8 --vram-reserve-mib 384 --prompt-batch 2048`
+- **Env overrides:** `STRATA_NEMO_STREAM_MIN_USES=4, STRATA_COLD_POOL=1, STRATA_WDDM_MARGIN_MIB=384` (all new Round 3 optimizations ON by default)
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs R2 | Decode (tok/s) | vs R2 | VRAM Experts | VRAM Hit | Swaps | vs R2 Swaps | Wall (s) | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1k | 1,024 | 57.6 | *(cold OS cache)* | **22.02** | **+5.5%** | 3,948 (8.9 GiB) | 98.5% | **387** | -76.2% | 43.30 | `1a3c9f54ffbf694e` |
+| 4k | 4,096 | 196.3 | *(+32.8% vs R3 base)* | **21.90** | **+8.1%** | 3,948 (8.9 GiB) | 99.3% | **385** | -78.6% | 46.85 | `25281ec353c91fe8` |
+| 8k | 8,192 | 239.8 | -15.8% | **23.98** | **+37.2%** | 3,948 (8.9 GiB) | 99.4% | **450** | -74.1% | 59.55 | `b8df2beb3dca9586` |
+| 16k | 16,384 | **334.7** | **+2.2%** | **21.33** | **+13.4%** | 3,948 (8.9 GiB) | 99.5% | **479** | -72.5% | 75.67 | `facfce7cb8891d8f` |
+| 32k | 32,768 | **433.8** | **+18.4%** | **16.95** | **+16.7%** | 3,947 (8.9 GiB) | 99.6% | **321** | -80.3% | 103.61 | `278f3f44a72d4291` |
+
+*(Every single output hash from 1k to 32k is bit-identical to Round 2. Peak single-point 1k decode observed with `--prompt-batch 1024`: `23.00 tok/s`, and 8k decode with `STRATA_NEMO_STAGE_MB=256`: `24.41 tok/s`.)*
