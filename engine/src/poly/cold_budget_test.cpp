@@ -20,6 +20,53 @@ int failed = 0;
 constexpr size_t MiB = size_t(1) << 20;
 constexpr size_t GiB = size_t(1) << 30;
 
+void test_windows_soft_mmap() {
+    CHECK(use_windows_soft_mmap(0, false, false, false, false));
+    CHECK(use_windows_soft_mmap(1, false, false, false, false));
+    // Windows cannot enable direct I/O here. The request alone must select the cached pool.
+    CHECK(!use_windows_soft_mmap(1, false, true, false, false));
+    CHECK(!use_windows_soft_mmap(1, true, false, false, false));
+    CHECK(!use_windows_soft_mmap(1, false, false, true, false));
+    CHECK(!use_windows_soft_mmap(1, false, false, false, true));
+    CHECK(!use_windows_soft_mmap(-1, false, false, false, false));
+}
+
+void test_warm_pin_budget() {
+    const size_t budget = 512 * MiB, pool = 64 * MiB, preferred = 256 * MiB;
+    // A mapped LUT only reserves its preferred pages. The heap also reserves its alignment padding.
+    const size_t heap = preferred + kColdLutAlignBytes;
+    CHECK(warm_pin_budget(GiB, budget, pool, preferred) == 192 * MiB);
+    CHECK(warm_pin_budget(GiB, budget, pool, heap) == 192 * MiB - kColdLutAlignBytes);
+    CHECK(warm_pin_budget(64 * MiB, budget, 0, preferred) == 64 * MiB);
+    CHECK(warm_pin_budget(0, budget, pool, preferred) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, budget - pool) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, budget - pool + 1) == 0);
+    CHECK(warm_pin_budget(GiB, budget, SIZE_MAX, SIZE_MAX) == 0);
+    CHECK(warm_pin_budget(GiB, 0, 0, 0) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, 0) == budget - pool);
+
+    // ram_keep() charges only the copies actually pinned. Lazy pool activation must leave them intact.
+    const size_t pinned = 128 * MiB;
+    CHECK(remaining_expert_ram(budget, pool, preferred, pinned) == 64 * MiB);
+    CHECK(remaining_expert_ram(budget, pool, preferred, SIZE_MAX) == 0);
+    const size_t room = remaining_expert_ram(budget, 0, preferred, pinned);
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0, bytes = 0;
+    plan_unbounded_cold_pool(room >> 20, false, {{3 * MiB, 100}}, 32, planned, slots, bytes, false, room);
+    CHECK(slots == 42 && bytes == slots * 3 * MiB);
+    CHECK(bytes + preferred + pinned <= budget);
+    plan_unbounded_cold_pool(0, false, {{3 * MiB, 100}}, 32, planned, slots, bytes, false, 0);
+    CHECK(slots == 0 && bytes == 0);
+
+    // The Windows cached fallback must still get readers on a small budget, without allocating 64 slots.
+    const size_t raw = 104448;  // Q8_0 gate, up and down matrices, 256 by 128 each
+    plan_unbounded_cold_pool(1, false, {{raw, 28}}, 32, planned, slots, bytes, false, MiB);
+    CHECK(slots == 10 && bytes == slots * raw && bytes <= MiB);
+    CHECK(planned[0].prot_max == 0);
+    plan_unbounded_cold_pool(0, false, {{raw, 28}}, 32, planned, slots, bytes, false, raw - 1);
+    CHECK(slots == 0 && bytes == 0);
+}
+
 void test_bounded_pinned_coexistence_no_quarter_split() {
     // 20 GiB free on Windows with 0 cached_file_bytes -> safe_avail = 17 GiB; asked 4096 MiB -> 4096 MiB budget.
     const PinnedRamBudget rb = compute_pinned_ram_budget(4096 * MiB, 20 * GiB, 0, true);
@@ -215,6 +262,79 @@ void test_should_warm_ple_table() {
     CHECK(!should_warm_ple_table(0, ple, 0));
     CHECK(!should_warm_ple_table(64 * GiB, 0, 0));
     CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), ple, std::numeric_limits<size_t>::max() - 1024));
+
+    // 32 GB Windows partial-cache regression (8 GB GPU + 32 GB RAM, Qwen4 35B-A3B GSQ-RCO-IQ3_S):
+    // 10.73 GiB PLE + 9.64 GiB full .tmaclut + 1.25 GiB --conversation-cache-mib + 4.0 GiB headroom = 25.62 GiB.
+    // Even with 23.89 GiB free before load (or ~20.5 GiB at on_loaded()), warming MUST be skipped.
+    const size_t q4_ple = 10988 * MiB;
+    const size_t full_tmaclut = 9872 * MiB;
+    const size_t conv_1280 = 1280 * MiB;
+    CHECK(!should_warm_ple_table(24463 * MiB, q4_ple, full_tmaclut, conv_1280));
+    CHECK(!should_warm_ple_table(20992 * MiB, q4_ple, full_tmaclut, conv_1280));
+    CHECK(!should_warm_ple_table(24463 * MiB, q4_ple, full_tmaclut, 0));
+
+    // Conversation cache reservation alone can also tip a marginal 32 GB host over threshold.
+    CHECK(should_warm_ple_table(21000 * MiB, q4_ple, 5400 * MiB, 0));
+    CHECK(!should_warm_ple_table(21000 * MiB, q4_ple, 5400 * MiB, conv_1280));
+
+    // 32 GB host with 24 GB GPU (all_cached -> pending_cold = 0) still warms with 1280 MiB conv cache:
+    // 10.73 + 0 + 1.25 + 4.0 = 15.98 GiB < 20.0 GiB avail.
+    CHECK(should_warm_ple_table(20500 * MiB, q4_ple, 0, conv_1280));
+
+    // 48 GB and 64 GB hosts comfortably cover PLE + full .tmaclut + conv cache + headroom -> WARM.
+    CHECK(should_warm_ple_table(38 * GiB, q4_ple, full_tmaclut, conv_1280));
+    CHECK(should_warm_ple_table(48 * GiB, q4_ple, full_tmaclut, conv_1280));
+
+    // Exact conversation-cache boundary and saturation safety.
+    CHECK(!should_warm_ple_table(q4_ple + conv_1280 + 4 * GiB, q4_ple, 0, conv_1280));
+    CHECK(should_warm_ple_table(q4_ple + conv_1280 + 4 * GiB + 1, q4_ple, 0, conv_1280));
+    CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), q4_ple, 0,
+                                 std::numeric_limits<size_t>::max() - 1024));
+}
+
+void test_pending_mapped_cold_lut_bytes() {
+    constexpr size_t kPage = 4096;
+    constexpr size_t kExperts = 256;
+    constexpr size_t kLayers = 41;
+    // 960 KiB packed per expert across 41 MoE layers x 256 experts = 9,840 MiB (~9.61 GiB).
+    constexpr size_t kPacked = 960 * 1024;
+    const std::vector<size_t> layers(kLayers, kPacked);
+    std::vector<uint8_t> locked(kLayers * kExperts, 0);
+    std::vector<uint8_t> touched(kLayers * kExperts, 0);
+
+    // Partial cache: counts ALL unlocked, untouched experts (not just a preferred subset).
+    const size_t full = pending_mapped_cold_lut_bytes(/*all_cached=*/false, kExperts, kPage, layers, locked, touched);
+    CHECK(full == kLayers * kExperts * kPacked);
+
+    // All experts in VRAM: zero CPU misses at load -> 0 pending LUT bytes.
+    CHECK(pending_mapped_cold_lut_bytes(/*all_cached=*/true, kExperts, kPage, layers, locked, touched) == 0);
+
+    // Locked or already-touched experts are excluded (no double-counting with avail_phys_bytes),
+    // while all remaining unpreferred experts stay counted.
+    for (size_t i = 0; i < 6000; ++i) locked[i] = 1;
+    for (size_t i = 6000; i < 6100; ++i) touched[i] = 1;
+    locked[6000] = 1; // overlap between locked and touched must not subtract twice
+    const size_t rem = pending_mapped_cold_lut_bytes(false, kExperts, kPage, layers, locked, touched);
+    CHECK(rem == (kLayers * kExperts - 6100) * kPacked);
+
+    // Layer-split non-double-counting: card 0 owns layers 0..19, card 1 owns layers 20..40.
+    std::vector<size_t> card0(kLayers, 0), card1(kLayers, 0);
+    for (size_t il = 0; il < 20; ++il) card0[il] = kPacked;
+    for (size_t il = 20; il < kLayers; ++il) card1[il] = kPacked;
+    const std::vector<uint8_t> none(kLayers * kExperts, 0);
+    const size_t p0 = pending_mapped_cold_lut_bytes(false, kExperts, kPage, card0, none, none);
+    const size_t p1 = pending_mapped_cold_lut_bytes(false, kExperts, kPage, card1, none, none);
+    CHECK(p0 + p1 == full);
+
+    // Page-rounding for non-page-multiple packed sizes and saturation safety.
+    CHECK(round_up_page_sz(0, kPage) == 0);
+    CHECK(round_up_page_sz(4096, kPage) == 4096);
+    CHECK(round_up_page_sz(4097, kPage) == 8192);
+    CHECK(round_up_page_sz(std::numeric_limits<size_t>::max() - 10, kPage) == std::numeric_limits<size_t>::max());
+    const std::vector<size_t> unaligned = {4097, 0, 8192};
+    CHECK(pending_mapped_cold_lut_bytes(false, 2, kPage, unaligned, {}, {}) == 2 * 8192 + 2 * 8192);
+    CHECK(pending_mapped_cold_lut_bytes(false, 0, kPage, unaligned, {}, {}) == 0);
+    CHECK(pending_mapped_cold_lut_bytes(false, 2, 0, unaligned, {}, {}) == 0);
 }
 
 void test_plan_unbounded_cold_pool_zero_outside() {
@@ -448,6 +568,8 @@ void test_plan_unbounded_cold_pool_bound_multi_class() {
 }  // namespace
 
 int main() {
+    test_windows_soft_mmap();
+    test_warm_pin_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();
     test_cold_lut_full_fit_skips_pool();
@@ -455,6 +577,7 @@ int main() {
     test_saturating_arithmetic_near_size_max();
     test_plan_pool_classes_no_wrap_or_hang();
     test_should_warm_ple_table();
+    test_pending_mapped_cold_lut_bytes();
     test_plan_unbounded_cold_pool_zero_outside();
     test_plan_unbounded_cold_pool_single_class();
     test_plan_unbounded_cold_pool_multi_class();

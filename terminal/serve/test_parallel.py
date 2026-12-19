@@ -98,7 +98,7 @@ print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" co_read=1" if "--co-read" in args else "") +
       (" expert_slots=100 experts=100 all_cached=1" if "--all-cached" in args else "") +
       (" expert_slots=40 experts=100 all_cached=0" if "--partial-cached" in args else "") +
-      (" pinned_tokens=0 pinned_slots=0" if "--pins" in args else ""), flush=True)
+      (" pinned_tokens=0 pinned_slots=0 disk_pins=1" if "--pins" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -204,6 +204,7 @@ while True:
             continue
         rest = line[8:].strip()
         name = rest.split()[0]
+        is_disk = ("resident=disk" in rest.split()) or ("resident=spill" in rest.split())
         save_path = rest.split("path=", 1)[1] if "path=" in rest else None
         pins[name] = list(pin_last)
         if save_path:
@@ -211,16 +212,23 @@ while True:
             _p = _pl.Path(save_path)
             _p.parent.mkdir(parents=True, exist_ok=True)
             _p.write_text(_json.dumps(pins[name]), encoding="utf-8")
-        print(f"PINNED {len(pins[name])} {len(pins[name]) * 64} 1.0", flush=True)
+        print(f"PINNED {len(pins[name])} {0 if is_disk else len(pins[name]) * 64} 1.0", flush=True)
         continue
     if line.startswith("PIN_LOAD "):
         if active:
             print("SERR invalid 0 PIN_LOAD requires all --batch slots to be idle", flush=True)
             continue
         import json as _json, pathlib as _pl
-        _, name, path = line.split(" ", 2)
-        pins[name] = _json.loads(_pl.Path(path.strip()).read_text(encoding="utf-8"))
-        print(f"PINNED {len(pins[name])} {len(pins[name]) * 64} 1.0", flush=True)
+        _, name, rest_load = line.split(" ", 2)
+        rest_load = rest_load.strip()
+        is_disk = False
+        if rest_load.startswith("resident=disk "):
+            is_disk = True
+            rest_load = rest_load[len("resident=disk "):].strip()
+        elif rest_load.startswith("resident=ram "):
+            rest_load = rest_load[len("resident=ram "):].strip()
+        pins[name] = _json.loads(_pl.Path(rest_load).read_text(encoding="utf-8"))
+        print(f"PINNED {len(pins[name])} {0 if is_disk else len(pins[name]) * 64} 1.0", flush=True)
         continue
     if line == "UNPIN" or line.startswith("UNPIN "):
         if line == "UNPIN":
@@ -1643,19 +1651,98 @@ class StrataPinWithBatch(FakeEngineCase):
         self.assertGreaterEqual(body["strata_pin"]["preempted"], 1)
         self.assertEqual(body["strata_pin"]["status"], "pinned")
 
+    def test_strata_pin_cache_mode_under_batch_no_pin_cur_and_preempt_skips(self):
+        self.start(2, more=("--pins", "--slow-prefill"))
+        room_sys = "Ephemeral room cache warmup prefix for batch engine. " * 6
+
+        # 1) Preempted mid-prefill under --batch: skips immediately without retrying or calling PIN_CUR
+        out = {}
+
+        def run_warm():
+            out["warm"] = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": room_sys},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-cache-preempt", "resident": "cache", "prefill_only": True},
+            })
+
+        t = threading.Thread(target=run_warm, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10.0
+        while self.engine.progress is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(self.engine.progress, "prefill warmup did not start emitting PP progress")
+        real = self.chat("urgent interactive query", max_tokens=16)
+        self.assertEqual(real["choices"][0]["message"]["content"], "ok, done.")
+        t.join(30)
+        self.assertIn("warm", out)
+        st, body = out["warm"]
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["strata_pin"]["resident"], "cache")
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "preempted")
+        self.assertEqual(body["strata_pin"]["preempted"], 1)
+        self.assertEqual(body["usage"]["prompt_tokens"], 0)
+        self.assertEqual(body["usage"]["total_tokens"], 0)
+
+        # 2) Idle warm completes without PIN_CUR
+        st_ok, body_ok = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": "Short idle cache warm."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "room-cache-ok", "resident": "cache"},
+        })
+        self.assertEqual(st_ok, 200, body_ok)
+        self.assertIs(body_ok["strata_pin"]["skipped"], False)
+        self.assertEqual(body_ok["strata_pin"]["pin_ms"], 0.0)
+        self.assertGreater(body_ok["strata_pin"]["tokens"], 0)
+        self.assertEqual(body_ok["usage"]["prompt_tokens"], body_ok["strata_pin"]["tokens"])
+
+        lines = self.log.read_text().splitlines()
+        self.assertFalse(any(l.startswith("PIN_CUR") for l in lines), lines)
+        # 3 GEN lines total: 1 preempted warm (no retry) + 1 interactive chat + 1 idle warm
+        gen_lines = [l for l in lines if l.startswith("GEN ")]
+        self.assertEqual(len(gen_lines), 3, lines)
+        self.assertEqual(sum(1 for l in gen_lines if l == gen_lines[0]), 1, lines)
+
+        # 3) While a batch decode slot is active, resident="cache" fails fast with skipped=True, reason="busy"
+        busy_out = {}
+        t_busy = threading.Thread(target=lambda: busy_out.__setitem__("chat", self.chat("LONGREPLY busy", max_tokens=64)))
+        t_busy.start()
+        deadline = time.monotonic() + 10.0
+        while not any(self.engine.slot_busy) and self.svc.real_requests_pending == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        st_busy, body_busy = self.post({
+            "model": "x", "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Short busy cache warm."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "room-cache-busy", "resident": "cache"},
+        })
+        t_busy.join(30)
+        self.assertEqual(st_busy, 200, body_busy)
+        self.assertIs(body_busy["strata_pin"]["skipped"], True)
+        self.assertEqual(body_busy["strata_pin"]["reason"], "busy")
+        self.assertEqual(body_busy["usage"]["prompt_tokens"], 0)
+        self.assertIn("done.", busy_out["chat"]["choices"][0]["message"]["content"])
+
     def test_load_saved_pins_reloads_and_busy_slot_refuses_direct_pin(self):
         self.start(2, more=("--pins",))
         pins_dir = Path(self.tmp.name) / "cfg.pins"
         pins_dir.mkdir(parents=True, exist_ok=True)
         (pins_dir / "saved.bin").write_text(json.dumps([101, 102, 103, 104]), encoding="utf-8")
+        (pins_dir / "disk").mkdir(parents=True, exist_ok=True)
+        (pins_dir / "disk" / "saved-xhigh.bin").write_text(json.dumps([201, 202, 203, 204, 205]), encoding="utf-8")
         self.svc.config_path = str(Path(self.tmp.name) / "cfg.json")
         self.svc.load_saved_pins()
 
-        # Next request starting with those 4 tokens reuses them in batch mode.
+        # Next request starting with either RAM pin or disk pin tokens reuses them in batch mode.
         r_hit = self.engine.generate_batched([101, 102, 103, 104, 105, 106], 8, {}, threading.Event())
         toks = [t for t in r_hit if t is not None]
         self.assertTrue(toks)
         self.assertEqual(self.engine.last["reused"], 4)
+        r_disk = self.engine.generate_batched([201, 202, 203, 204, 205, 206], 8, {}, threading.Event())
+        self.assertTrue([t for t in r_disk if t is not None])
+        self.assertEqual(self.engine.last["reused"], 5)
 
         # While two batch slots are active, direct PIN_CUR refuses cleanly without breaking active decodes.
         out = {}
@@ -1734,7 +1821,7 @@ class StrataPinWithBatch(FakeEngineCase):
 
 
 class MaxActiveDecodeParsing(unittest.TestCase):
-    """P0-a (WHI-1366): CLI / config / env parsing for --max-active-decode and --decode-quantum."""
+    """P0-a: CLI / config / env parsing for --max-active-decode and --decode-quantum."""
 
     def test_parse_max_active_decode(self):
         p = server.parse_max_active_decode
@@ -1777,7 +1864,7 @@ class MaxActiveDecodeParsing(unittest.TestCase):
 
 
 class MaxActiveDecode(FakeEngineCase):
-    """P0-a (WHI-1366): decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
+    """P0-a: decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
 
     def start_capped(self, slots=4, max_active=2, quantum=0, more=()):
         self.start(slots, reuse=True, more=("--log-steps", *more))
@@ -1962,25 +2049,24 @@ class MaxActiveDecode(FakeEngineCase):
         p_long = list(b"hold LONGREPLY " + b"x" * 32)
         p_wait = list(b"wait LONGREPLY " + b"y" * 32)
         res = {}
+        c1 = threading.Event()
+        t1_started = threading.Event()
+        c1._strata_queue_started = t1_started.set
         c2 = threading.Event()
-        # Hold ctl briefly so both requests enter batched mode (neither takes solo GEN shortcut).
+        # Start t1 first and wait until it owns ctl and has sent GEN, then start t2 so t1 always promotes
+        # and takes the single max_active=1 decode permit while t2 waits in decode_waiters and expires.
         t1 = threading.Thread(target=lambda: res.__setitem__(
-            "1", [t for t in self.engine.generate_batched(p_long, 64, {}, threading.Event()) if t is not None]))
+            "1", [t for t in self.engine.generate_batched(p_long, 64, {}, c1) if t is not None]))
         def run_c2():
             try:
                 res["2"] = ("ok", [t for t in self.engine.generate_batched(p_wait, 64, {}, c2) if t is not None])
             except Exception as e:
                 res["2"] = ("err", e)
         t2 = threading.Thread(target=run_c2)
-        with self.engine.ctl:
-            t1.start()
-            deadline = time.monotonic() + 5.0
-            while self.engine.waiting < 1 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            c2._strata_queue_deadline = time.monotonic() + 0.25
-            t2.start()
-            while self.engine.waiting < 2 and time.monotonic() < deadline:
-                time.sleep(0.01)
+        t1.start()
+        self.assertTrue(t1_started.wait(10.0), "t1 did not start")
+        c2._strata_queue_deadline = time.monotonic() + 0.25
+        t2.start()
         t1.join(30); t2.join(30)
         self.assertEqual(res["2"][0], "err", res)
         self.assertIsInstance(res["2"][1], server.QueueWaitExpired)

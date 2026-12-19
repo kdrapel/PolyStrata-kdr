@@ -11,11 +11,12 @@ from tools.gguf_reader import GGUFFile
 
 Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
 Q4_FAMILIES = frozenset({"inkling"})
+NVFP4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
 BASINKV_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
 GDN_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel"})
 POLY_PROFILES = ("lossless", "fast", "off")
 _BOOL_FLAGS = frozenset({
-    "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse",
+    "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
     "--tail-renorm", "--no-tail-renorm", "--basinkv-paged", "--prefill-prefetch",
 })
 _SETUP_CHOICE_FLAGS = frozenset({
@@ -29,6 +30,10 @@ def is_small_mac_inkling(family, ram_gb) -> bool:
     return family == "inkling" and ram_gb is not None and 0 < ram_gb <= SMALL_MAC_INKLING_MAX_GB
 
 
+def normalize_poly_kv(kv):
+    return "nvfp4" if kv == "fp4" else kv
+
+
 def add_arguments(parser):
     parser.add_argument("--metal-optimize", action="store_true", default=None,
                         help="enable optimized strata-poly Metal kernels (default)")
@@ -36,8 +41,8 @@ def add_arguments(parser):
                         help="disable optimized strata-poly Metal kernels")
     parser.add_argument("--metal-memory", choices=("legacy", "balanced"), default=None,
                         help="strata-poly memory policy (default balanced); omitted keeps a saved setting")
-    parser.add_argument("--poly-kv", choices=("fp16", "q8_0", "q4_0"), default=None,
-                        help="strata-poly KV override; default Q8 for compatible Qwen35MoE/Qwen4 models and <=20 GB Inkling Macs, otherwise FP16 (q4_0 for Inkling 2)")
+    parser.add_argument("--poly-kv", choices=("fp16", "q8_0", "q4_0", "nvfp4", "fp4"), default=None,
+                        help="strata-poly KV override; default Q8 for compatible Qwen35MoE/Qwen4 models and <=20 GB Inkling Macs, otherwise FP16 (q4_0 for Inkling 2; nvfp4/fp4 for Qwen4)")
     parser.add_argument("--attn-requant", choices=("off", "q5_k", "q6_k", "q5_0", "q4_0", "iq4_nl"), default=None,
                         help="Inkling 2: requantize attention matrices at load (off disables)")
     parser.add_argument("--prompt-cache", type=int, default=None,
@@ -64,11 +69,13 @@ def validate(a, poly_families):
             "--metal-optimize, --no-metal-optimize, --metal-memory, --poly-kv, --attn-requant, "
             "--prompt-cache, --prompt-batch, --poly-profile and --no-draft require a strata-poly --family"
         )
-    kv = getattr(a, "poly_kv", None)
+    kv = normalize_poly_kv(getattr(a, "poly_kv", None))
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
         raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (Qwen4) or inkling")
     if kv == "q4_0" and a.family not in Q4_FAMILIES:
         raise ValueError("--poly-kv q4_0 requires inkling")
+    if kv == "nvfp4" and a.family not in NVFP4_FAMILIES:
+        raise ValueError("--poly-kv nvfp4 requires qwen4 (qwen4, qwen4-gsq or qwen4-gsq-swift)")
     if getattr(a, "attn_requant", None) is not None and a.family != "inkling":
         raise ValueError("--attn-requant requires inkling")
     prompt_cache = getattr(a, "prompt_cache", None)
@@ -126,18 +133,23 @@ def explicit_args(a) -> list[str]:
         ("prompt_batch", "--prompt-batch"),
     ):
         value = getattr(a, attr, None)
+        if attr == "poly_kv":
+            value = normalize_poly_kv(value)
         if value is not None:
             out.extend((flag, str(value)))
     return out
 
 
 def kv_header_error(headers, kv) -> str | None:
-    """Return an error reason when GGUF headers cannot support --kv q8_0/q4_0, else None."""
-    if kv not in ("q8_0", "q4_0"):
+    """Return an error reason when GGUF headers cannot support --kv q8_0/q4_0/nvfp4, else None."""
+    kv = normalize_poly_kv(kv)
+    if kv not in ("q8_0", "q4_0", "nvfp4"):
         return None
     if not headers:
         if kv == "q4_0":
             return "--kv q4_0 requires a verified Inkling 2 GGUF header (key_length=128, value_length=128, relative_length=16)"
+        if kv == "nvfp4":
+            return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) GGUF header (head_dim multiple of 16 up to 256, GQA group size in [1, 16])"
         return "--kv q8_0 requires a verified Qwen35MoE, Qwen4 or Inkling 2 GGUF header"
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
@@ -152,6 +164,14 @@ def kv_header_error(headers, kv) -> str | None:
         if arch in ("inkling2_loop", "inkling2") and key_len is not None and key_len % 32 == 0 and val_len == key_len:
             return None
         return "--kv q8_0 requires a verified Qwen35MoE, Qwen4 or Inkling 2 GGUF header (key_length == value_length, multiple of 32)"
+    if kv == "nvfp4":
+        n_kv = pos_int("attention.head_count_kv")
+        n_head = pos_int("attention.head_count")
+        if (arch == "qwen4exp" and key_len is not None and key_len <= 256 and key_len % 16 == 0 and
+                val_len == key_len and n_kv is not None and n_head is not None and
+                n_head % n_kv == 0 and 1 <= (n_head // n_kv) <= 16):
+            return None
+        return "--kv nvfp4 requires a verified Qwen4 (qwen4exp) GGUF header (key_length == value_length, multiple of 16 up to 256, GQA group size in [1, 16])"
     rel_len = pos_int("attention.relative_length")
     if arch in ("inkling2_loop", "inkling2") and key_len == 128 and val_len == 128 and rel_len == 16:
         return None
@@ -172,6 +192,9 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     strip_flag(args, "--metal-optimize", takes_value=False)
     strip_flag(args, "--no-metal-optimize", takes_value=False)
     args.append("--metal-optimize" if optimize else "--no-metal-optimize")
+    written = old.get("args_written", [])
+    if not isinstance(written, list) or not all(isinstance(x, str) for x in written):
+        written = []
     small_inkling = is_small_mac_inkling(family, ram_gb)
     for attr, flag, default in (
         ("metal_memory", "--metal-memory", "balanced"),
@@ -182,7 +205,15 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     ):
         value = getattr(a, attr, None)
         if value is None:
-            value = flag_value(previous, flag, default)
+            if attr == "poly_kv" and old.get("poly_auto_kv") is True:
+                prev_kv = flag_value(previous, flag, None)
+                written_kv = flag_value(written, flag, None) if written else prev_kv
+                # Unmodified auto-generated --kv is ephemeral so reruns can upgrade to BasinKV or --poly-profile off.
+                value = default if prev_kv == written_kv else prev_kv
+            else:
+                value = flag_value(previous, flag, default)
+        if attr == "poly_kv":
+            value = normalize_poly_kv(value)
         if value is not None:
             strip_flag(args, flag, takes_value=True)
             args.extend((flag, str(value)))
@@ -327,6 +358,7 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     if not count or nextn is None or nextn >= count or not heads or not dim or number("attention.value_length") != dim:
         result["reason"] = f"{label} KV geometry incomplete"
         return result
+    kv = normalize_poly_kv(kv)
     if kv == "auto":
         kv = "q8_0" if (arch == "qwen35moe" and dim % 32 == 0) else "fp16"
     result["kv_format"] = kv
@@ -337,11 +369,20 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     layers = range(base + int(enabled))
     attn = [i for i in layers if f"blk.{i}.attn_k.weight" in names]
     gdn = [i for i in layers if f"blk.{i}.attn_qkv.weight" in names or f"blk.{i}.attn_qkv_gate.weight" in names]
-    if len(attn) + len(gdn) != len(layers) or kv not in ("fp16", "q8_0") or (kv == "q8_0" and dim % 32):
+    n_head = number("attention.head_count")
+    nvfp4_ok = (arch == "qwen4exp" and dim <= 256 and dim % 16 == 0 and
+                n_head is not None and n_head > 0 and n_head % heads == 0 and 1 <= (n_head // heads) <= 16)
+    if (len(attn) + len(gdn) != len(layers) or kv not in ("fp16", "q8_0", "nvfp4")
+            or (kv == "q8_0" and dim % 32) or (kv == "nvfp4" and not nvfp4_ok)):
         result["reason"] = f"{label} layer or KV geometry incomplete"
         return result
     has_ple = "per_layer_token_embd.weight" in names
-    row = 2 * heads * (dim * 2 if kv == "fp16" else dim + (dim // 32) * 2)
+    if kv == "fp16":
+        row = 2 * heads * (dim * 2)
+    elif kv == "q8_0":
+        row = 2 * heads * (dim + (dim // 32) * 2)
+    else:
+        row = 2 * heads * (dim // 2 + dim // 16)
     initial = min(context, 4096) if memory == "balanced" else context
     result.update(kv_initial_bytes=len(attn) * row * initial * slots,
                   kv_max_bytes=len(attn) * row * context * slots,
@@ -384,26 +425,48 @@ def default_min_free_mib(ram_gb: float) -> int | None:
 def recommend_linger_tier(ram_gb: float) -> dict:
     """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
 
-    All tiers default to 2-slot concurrency so foreground chat never blocks behind background model_invoke:
-    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 256 MiB, conv cache 512 MiB, fp16 snapshots)
+    All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
+    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 384 MiB, conv cache 512 MiB, fp16 snapshots)
     - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
-    - >= 48 GiB (48 / 64 / 128 GB Macs): 32K 2-slot 100% lossless Q8_0 KV + FP32 snapshots + 1024 MiB shared prefix
+    - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
+    - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
     """
     ram = float(ram_gb or 0.0)
-    if ram >= 48.0:
+    if ram >= 96.0:
         return {
-            "tier": ">=48GB",
-            "mode": "linger-lossless-batch2",
-            "context": 32768,
-            "parallel": 2,
-            "max_active_decode": 2,
-            "decode_quantum": 8,
+            "tier": ">=96GB",
+            "mode": "linger-flagship-batch8",
+            "context": 131072,
+            "parallel": 8,
+            "max_active_decode": 8,
+            "decode_quantum": 16,
             "kv": "q8_0",
+            "kv_whole": True,
             "basinkv_pool_mib": None,
             "lossless": True,
             "snap_dtype": None,
-            "shared_prefix_mib": 1024,
-            "conversation_cache_mib": 1024,
+            "shared_prefix_mib": 8192,
+            "conversation_cache_mib": 8192,
+            "min_free_mib": 2560,
+            "swap_adaptive": False,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 0,
+        }
+    if ram >= 48.0:
+        return {
+            "tier": "48-95GB",
+            "mode": "linger-lossless-batch4",
+            "context": 65536,
+            "parallel": 4,
+            "max_active_decode": 4,
+            "decode_quantum": 8,
+            "kv": "q8_0",
+            "kv_whole": True,
+            "basinkv_pool_mib": None,
+            "lossless": True,
+            "snap_dtype": None,
+            "shared_prefix_mib": 2048,
+            "conversation_cache_mib": 2048,
             "min_free_mib": 2560,
             "swap_adaptive": False,
             "effort_position": "end",
@@ -418,12 +481,13 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "max_active_decode": 2,
             "decode_quantum": 8,
             "kv": "basinkv",
+            "kv_whole": False,
             "basinkv_pool_mib": 512 if ram <= 24.0 else 768,
             "lossless": False,
             "snap_dtype": "fp16",
             "shared_prefix_mib": 512,
             "conversation_cache_mib": 1024,
-            "min_free_mib": 1536 if ram <= 24.0 else 2560,
+            "min_free_mib": default_min_free_mib(ram) or 2560,
             "swap_adaptive": ram <= 24.0,
             "effort_position": "end",
             "reasoning_budget_tokens": 0,
@@ -436,12 +500,13 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "max_active_decode": 2,
         "decode_quantum": 8,
         "kv": "basinkv",
-        "basinkv_pool_mib": 256,
+        "kv_whole": False,
+        "basinkv_pool_mib": 384,
         "lossless": False,
         "snap_dtype": "fp16",
         "shared_prefix_mib": 512,
         "conversation_cache_mib": 512,
-        "min_free_mib": 1024 if ram <= 16.0 else 1152,
+        "min_free_mib": default_min_free_mib(ram) or 2560,
         "swap_adaptive": True,
         "effort_position": "end",
         "reasoning_budget_tokens": 0,
@@ -536,6 +601,13 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         cfg_updates["effort_position"] = "end"
         reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
                        "server answer_room handles dynamic thinking room unless an explicit budget is set")
+    elif regime == "all_cached" and ram_gb >= 48.0:
+        conv_mib = 8192 if ram_gb >= 96.0 else 2048
+        args += ["--conversation-cache-mib", str(conv_mib)]
+        reasons.append(f"all_cached >=48 GB: conversation KV cache ({conv_mib} MiB) keeps multi-turn sessions hot")
+        if family == "qwen4":
+            cfg_updates["effort_position"] = "end"
+            reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes")
 
     if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
         args.append("--ple-direct")
@@ -550,7 +622,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     )
     if use_basinkv and ram_gb > 0.0:
         if ram_gb <= 18.0:
-            pool_mib = 320 if parallel <= 2 else 480
+            pool_mib = 384 if parallel <= 2 else 480
         elif ram_gb <= 24.0:
             pool_mib = 512 if parallel <= 2 else 768
         elif ram_gb <= 48.0 and parallel <= 2:
@@ -563,6 +635,10 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     elif family in Q8_FAMILIES and (regime in ("partial_cache", "tight_fit") or context >= 32768 or parallel >= 2):
         args += ["--kv", "q8_0"]
         reasons.append("Q8_0 KV cache halves attention memory footprint")
+
+    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv:
+        args.append("--kv-whole")
+        reasons.append("all_cached >=48 GB: --kv-whole pre-allocates KV in VRAM to preserve Metal ICB graph capture")
 
     if parallel <= 1 and draft and regime == "partial_cache" and family in GDN_FAMILIES:
         args += ["--window", "2"]
@@ -679,7 +755,8 @@ def _user_preserved_args(old: dict) -> list[str]:
 
 
 def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
-                       context=8192, parallel=1, draft=True, headers=(), estimate=None) -> dict:
+                       context=8192, parallel=1, draft=True, headers=(), estimate=None,
+                       allow_auto_kv=True) -> dict:
     """Resolve --poly-profile (CLI > saved > lossless), plan flags, and merge without overriding explicit/user flags."""
     old = old if isinstance(old, dict) else {}
     req = getattr(a, "poly_profile", None)
@@ -705,6 +782,7 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         or _has_flag(user_preserved, "--basinkv") or _has_flag(user_preserved, "--kv-sparse")
         or old_basinkv_cfg
     )
+    has_user_kv_resident = _has_flag(existing, "--kv-resident") or _has_flag(user_preserved, "--kv-resident")
     has_user_ple = (
         _has_flag(existing, "--ple-direct") or _has_flag(existing, "--ple-mmap")
         or _has_flag(user_preserved, "--ple-direct") or _has_flag(user_preserved, "--ple-mmap")
@@ -738,7 +816,11 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
             continue
         if has_user_kv and (flag == "--kv" or flag.startswith("--basinkv")):
             continue
+        if flag == "--kv" and (not allow_auto_kv or (headers and kv_header_error(headers, val))):
+            continue
         if has_user_basinkv and (flag == "--kv" or flag == "--basinkv"):
+            continue
+        if (has_user_basinkv or has_user_kv_resident) and flag == "--kv-whole":
             continue
         if old_basinkv_cfg and flag.startswith("--basinkv-"):
             cfg_key = "basinkv_" + flag[len("--basinkv-"):].replace("-", "_")
@@ -840,6 +922,8 @@ def reconcile_carried_config(done: dict, plan: dict | None, previous: dict | Non
         done["poly_auto_kv"] = False
     if "--basinkv" in applied_flags and has_kv:
         drop.update(f for f in applied_flags if f.startswith("--basinkv"))
+    if "--kv-whole" in applied_flags and (has_basinkv or "--kv-resident" in final_flags):
+        drop.add("--kv-whole")
     if "--ple-direct" in applied_flags and "--ple-mmap" in final_flags:
         drop.add("--ple-direct")
     if "--tail-renorm" in applied_flags and "--no-tail-renorm" in final_flags:

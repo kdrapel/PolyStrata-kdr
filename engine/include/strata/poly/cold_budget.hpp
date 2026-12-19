@@ -25,15 +25,67 @@ inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;
 
+// An explicit uncached request still selects the read pool when direct I/O is unavailable.
+inline bool use_windows_soft_mmap(int64_t ram_experts_mib, bool pool_uncached, bool uncached_requested,
+                                  bool bounded_pinned, bool force_pool) {
+    return ram_experts_mib >= 0 && !pool_uncached && !uncached_requested && !bounded_pinned && !force_pool;
+}
+
+// The LUT reservation includes preferred pages for a mapping or the entire aligned allocation for a heap LUT.
+inline size_t remaining_expert_ram(size_t budget, size_t pool_bytes, size_t lut_reserved, size_t warm_pin_bytes = 0) {
+    budget -= std::min(budget, pool_bytes);
+    budget -= std::min(budget, lut_reserved);
+    return budget - std::min(budget, warm_pin_bytes);
+}
+
+inline size_t warm_pin_budget(size_t requested, size_t budget, size_t pool_bytes, size_t lut_reserved) {
+    return std::min(requested, remaining_expert_ram(budget, pool_bytes, lut_reserved));
+}
+
+inline size_t round_up_page_sz(size_t n, size_t page_bytes) {
+    if (n == 0 || page_bytes <= 1) return n;
+    const size_t rem = n % page_bytes;
+    return rem == 0 ? n : saturating_add_sz(n, page_bytes - rem);
+}
+
+// Estimates physical RAM still to be faulted from a file-backed .tmaclut mapping on one card.
+// Whenever any routed experts live outside VRAM (!all_cached), every unlocked, untouched expert on
+// the card's MoE layers can fault on CPU misses (both unpreferred cold experts and VRAM experts
+// later evicted by swaps), so all of them are counted rather than only preferred ones.
+// When all_cached is true, no CPU expert misses occur at load, so pending LUT RAM is 0.
+inline size_t pending_mapped_cold_lut_bytes(bool all_cached, size_t n_expert, size_t page_bytes,
+                                            const std::vector<size_t>& layer_packed_bytes,
+                                            const std::vector<uint8_t>& locked,
+                                            const std::vector<uint8_t>& touched) {
+    if (all_cached || n_expert == 0 || page_bytes == 0) return 0;
+    size_t pending = 0;
+    for (size_t il = 0; il < layer_packed_bytes.size(); ++il) {
+        const size_t packed = layer_packed_bytes[il];
+        if (packed == 0) continue;
+        const size_t expert_bytes = round_up_page_sz(packed, page_bytes);
+        const size_t row = saturating_mul_sz(il, n_expert);
+        for (size_t e = 0; e < n_expert; ++e) {
+            const size_t x = saturating_add_sz(row, e);
+            const bool is_locked = x < locked.size() && locked[x] != 0;
+            const bool is_touched = x < touched.size() && touched[x] != 0;
+            if (!is_locked && !is_touched) pending = saturating_add_sz(pending, expert_bytes);
+        }
+    }
+    return pending;
+}
+
 // Returns true iff background-warming Qwen4's mmap'd PLE table fits comfortably alongside
-// pending (not-yet-resident) cold routed expert RAM demand and OS headroom.
+// pending (not-yet-resident) cold routed expert RAM demand, reserved conversation cache RAM,
+// and OS headroom.
 // Buffers already allocated synchronously before on_loaded() (e.g., cold_lut_buf_, pinned mirror,
 // or mlock'd pool) are already reflected in avail_phys_bytes and must not be double-counted in
 // pending_cold_expert_bytes.
 inline bool should_warm_ple_table(size_t avail_phys_bytes, size_t ple_bytes, size_t pending_cold_expert_bytes,
+                                  size_t conversation_cache_bytes = 0,
                                   size_t headroom_bytes = kPleWarmHeadroomBytes) {
     if (ple_bytes == 0 || avail_phys_bytes == 0) return false;
-    const size_t need = saturating_add_sz(saturating_add_sz(ple_bytes, pending_cold_expert_bytes), headroom_bytes);
+    const size_t pending = saturating_add_sz(pending_cold_expert_bytes, conversation_cache_bytes);
+    const size_t need = saturating_add_sz(saturating_add_sz(ple_bytes, pending), headroom_bytes);
     return avail_phys_bytes > need;
 }
 
@@ -403,12 +455,15 @@ inline void plan_unbounded_cold_pool(size_t ram_experts_mib, bool pool_uncached,
                                      size_t turn_cap,
                                      std::vector<PoolClassPlan>& out_classes,
                                      size_t& out_slots, size_t& out_bytes,
-                                     bool bound_multi_class = false) {
+                                     bool bound_multi_class = false, size_t max_bytes = SIZE_MAX) {
     // Under a cgroup's limit (pool_uncached) the whole budget, so that kept_ has none of it.
     // Elsewhere a quarter, and kept_ the rest.
     size_t want = saturating_mul_sz(ram_experts_mib, size_t(1) << 20);
     if (!pool_uncached) want /= 4;
     plan_unbounded_cold_pool_bytes(want, classes, turn_cap, out_classes, out_slots, out_bytes, bound_multi_class);
+    // The 64-slot floor can exceed the entire remaining budget. Keep as many whole slots as fit.
+    if (out_bytes > max_bytes)
+        detail::plan_pool_classes(max_bytes, classes, turn_cap, out_classes, out_slots, out_bytes);
 }
 
 }  // namespace strata::poly

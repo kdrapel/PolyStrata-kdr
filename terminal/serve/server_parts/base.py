@@ -129,10 +129,23 @@ HOLD_KEY = "_strata_hold"
 # and `shared_prefix_mib > 0` in INFO.  The server's own key in `sampling`, never a client's.
 PREFIX_AT_KEY = "_strata_prefix_at"
 
+# Extra explicit KV cache breakpoint positions (`GEN` / `BGEN` `extra_marks=p1,p2,...`) for engines that advertise
+# `radix_prefix=1` in INFO.  The server's own key in `sampling`, never a client's.
+EXTRA_MARKS_KEY = "_strata_extra_marks"
 
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# Constrained decoding (grammar-guided JSON output and token-triggered tool-call grammar) keys for engines
+# that advertise `grammar=1` / `grammar_tool=1` in INFO. Server-internal keys in `sampling`, never accepted from a client.
+GRAMMAR_KEY = "_strata_grammar"
+GRAMMAR_TRIG_KEY = "_strata_gtrig"
+GRAMMAR_BAN_KEY = "_strata_gban"
+GRAMMAR_SPEC_KEY = "_strata_grammar_spec"
+GRAMMAR_TOOL_KEY = "_strata_gtool"
+GRAMMAR_REPLAY_KEY = "_strata_greplay"
+
+
+# #728: opt-in handling of reasoning that loops (which the single-token guard above cannot see).
+# "stop" ends the reply; "recover" (or true) swaps the xhigh instruction for low and keeps going.
+# "wrap" also detects repeated short lines and closes the thinking without changing sampling. Default: false.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -142,7 +155,13 @@ LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
+LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in opt-in "wrap" mode so short hesitation loops wrap early
+
+
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+
+
+LOOP_HESITATION_THRESHOLD = 0.65  # hesitation score threshold for short-line action-stub loops in <think>
 
 
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
@@ -324,6 +343,61 @@ class DegenerateLoopGuard:
                         return f"repeating_tool_loop(period={p},tokens={span})"
                     break
         return None
+
+
+_HESITATION_FENCE_RE = re.compile(r"`{3,}|~{3,}")
+_HESITATION_NON_PROSE_RE = re.compile(
+    r'[{}\[\]=<>|;:/\\`()"#$]|^[-*+•](?:\s|$)|^\d+[.)]|^(?:true|false|null|none),?$', re.IGNORECASE
+)
+_HESITATION_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
+
+
+def reasoning_hesitation_score(text: str) -> float:
+    """Score short prose loops like repeated 'Wait.' or 'Let me check.' in the last 16 non-empty lines.
+
+    At least 15 lines in that window must be short prose. Earlier lines only establish whether a code fence is open.
+    The score is between 0 and 1; compare it with LOOP_HESITATION_THRESHOLD.
+    """
+    window_lines = 16
+    recent: collections.deque[str | None] = collections.deque(maxlen=window_lines)
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if fence:
+            recent.append(None)
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif marker := _HESITATION_FENCE_RE.match(stripped):
+            fence = marker[0]
+            recent.append(None)
+        else:
+            recent.append(line)
+    if len(recent) < window_lines:
+        return 0.0
+
+    prose = []
+    for line in recent:
+        if line is None or line.expandtabs(4).startswith("    "):
+            continue
+        line = " ".join(line.split())
+        if len(line) > 56 or _HESITATION_NON_PROSE_RE.search(line) or not any(c.isalpha() for c in line):
+            continue
+        words = tuple(_HESITATION_WORD_RE.findall(line.casefold().replace("’", "'")))
+        if 1 <= len(words) <= 9:
+            prose.append(words)
+    if len(prose) < window_lines - 1:
+        return 0.0
+    counts = collections.Counter(prose)
+    repeated_line_fraction = sum(count for count in counts.values() if count >= 2) / len(prose)
+    words = [word for line in prose for word in line]
+    distinct_word_fraction = len(set(words)) / len(words)
+    if repeated_line_fraction >= 0.75 and distinct_word_fraction <= 0.42:
+        return repeated_line_fraction
+    if repeated_line_fraction >= 0.50 and distinct_word_fraction <= 0.35:
+        return round(1.0 - distinct_word_fraction, 3)
+    return 0.0
 
 
 def reasoning_repeat_coverage(text):

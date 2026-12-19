@@ -1,6 +1,7 @@
 // src/poly/inkling2.cpp - the layers of Inkling 2 with a looped core.  The reference for the math is llama.cpp's
 // inkling2 graph (src/models/inkling2.cpp and inkling2-loop.cpp).
 #include "inkling2.hpp"
+#include "dspark_q8.hpp"
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -232,6 +233,16 @@ void Inkling2::load_geometry() {
     // the cached experts' IQ3_S / IQ3_XXS and IQ1_S / IQ2_* products through the kernels that keep all lanes busy (CUDA;
     // the same bits)
     lane_slots_ = true;
+    independent_rows_ = true;
+#if defined(STRATA_GPU_METAL)
+    const char* multi = std::getenv("STRATA_POLY_INKLING_BELL_MULTI");
+    inkling_bell_multi_ = multi && multi[0] == '1' && multi[1] == '\0';
+    const char* generic = std::getenv("STRATA_POLY_BELL_MULTI");
+    if (generic && generic[0] == '0') inkling_bell_multi_ = false;
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    const char* multi = std::getenv("STRATA_POLY_INKLING_BELL_MULTI");
+    inkling_bell_multi_ = multi && multi[0] == '1' && multi[1] == '\0';
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies (kernel_tables_).  The same tables reach the same buffers, so the results are the same.  Measured on
@@ -1189,11 +1200,25 @@ void Inkling2::ds_load() {
         ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
     }
     {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot)
+        // Supports F32 (Unsloth DSpark) and Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589).
         const TensorInfo* mt = f.find("mask_embd.weight");
-        if (mt && mt->type == kTypeF32 && !mt->shape.empty() && mt->shape[0] == E &&
-            mt->elements() == E * (uint64_t) (ds_block_ - 1)) {
+        const uint64_t multi_elems = E * (uint64_t) (ds_block_ - 1);
+        const bool is_multi = mt && !mt->shape.empty() && mt->shape[0] == E && mt->elements() == multi_elems;
+        if (is_multi && mt->type == kTypeF32) {
             ds_mask_multi_ = true;
             ds_mask_ = (float*) to_dev(mt);
+        } else if (is_multi && mt->type == kDsparkTypeQ8_0) {
+            ds_mask_multi_ = true;
+            f.payload(*mt);
+            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) multi_elems);
+            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+        } else if (mt && mt->type == kDsparkTypeQ8_0 && mt->elements() == E) {
+            ds_mask_multi_ = false;
+            f.payload(*mt);
+            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) E);
+            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
         } else {
             ds_mask_multi_ = false;
             ds_mask_ = f32("mask_embd.weight", E);
@@ -1202,27 +1227,39 @@ void Inkling2::ds_load() {
     ds_norm_ = f32("output_norm.weight", E);
     ds_mnorm_ = f32(f.find("markov_ctx_norm.weight") ? "markov_ctx_norm.weight" : "dspark_norm.weight", E);
     ds_jb_ = f32("joint_proj.bias", 3 * R);
-    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (zero-padded to V on device)
+    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (BF16 or Q8_0, zero-padded to V on device; #589)
         const TensorInfo* w1 = f.find("markov_w1.weight");
-        if (!w1 || w1->type != kTypeBF16 || w1->shape.size() != 2 || w1->shape[0] != R ||
-            (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
+        if (!w1 || (w1->type != kTypeBF16 && w1->type != kDsparkTypeQ8_0) || w1->shape.size() != 2 ||
+            w1->shape[0] != R || (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
             throw std::runtime_error(opt_.draft_model + ": markov_w1.weight is " + (w1 ? shape_of(*w1) : "missing"));
-        const size_t src_bytes = f.payload(*w1);
         const size_t dst_bytes = (size_t) V * (size_t) R * 2;
         ds_w1_ = (uint16_t*) dmalloc(dst_bytes, "the drafter");
-        if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
-        ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
+        if (w1->type == kTypeBF16) {
+            const size_t src_bytes = f.payload(*w1);
+            if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
+            ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
+        } else {
+            f.payload(*w1);
+            const auto bf = dequant_q8_0_to_bf16(f.data(*w1), R, w1->shape[1], V);
+            ck(cudaMemcpy(ds_w1_, bf.data(), dst_bytes, cudaMemcpyHostToDevice), "the drafter");
+        }
     }
     {   // the recurrence's projection by its inputs: [state ; previous token's row] | hidden | context
         const uint64_t in = 2 * R + 2 * E;
-        const TensorInfo* t = find("joint_proj.weight", kTypeBF16, in, 3 * R);
+        const TensorInfo* t = f.find("joint_proj.weight");
+        const uint32_t jtype = (t && t->type == kDsparkTypeQ8_0) ? kDsparkTypeQ8_0 : kTypeBF16;
+        t = find("joint_proj.weight", jtype, in, 3 * R);
         f.payload(*t);
-        const uint16_t* w = (const uint16_t*) f.data(*t);
         std::vector<uint16_t> sp(3 * R * 2 * R), h(3 * R * E), c(3 * R * E);
-        for (uint64_t o = 0; o < 3 * R; ++o) {
-            std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
-            std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
-            std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+        if (jtype == kTypeBF16) {
+            const uint16_t* w = (const uint16_t*) f.data(*t);
+            for (uint64_t o = 0; o < 3 * R; ++o) {
+                std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
+                std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
+                std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+            }
+        } else {
+            split_joint_proj_q8_0_to_bf16(f.data(*t), R, E, sp, h, c);
         }
         const auto up = [&](const std::vector<uint16_t>& v, uint64_t n_in) {
             void* d = dmalloc(v.size() * 2, "the drafter");
@@ -1242,14 +1279,17 @@ void Inkling2::ds_load() {
     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
     h_ds_at_ = (long long*) hmalloc((2 * kDsRows + 1) * sizeof(long long), "pinned memory");
     if (ds_new_dspark_) {
-        // Pre-folded markov_w2.weight (BF16 [R, V_src]) + markov_w2.bias (F32 [V_src]): quantize directly to Q8_0.
+        // Pre-folded markov_w2.weight (BF16 or Q8_0 [R, V_src]) + markov_w2.bias (F32 [V_src]):
+        // BF16 quantizes to Q8_0; Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589) copies directly without re-quantizing.
         const TensorInfo* w2 = f.find("markov_w2.weight");
-        if (!w2 || w2->type != kTypeBF16 || w2->shape.size() != 2 || w2->shape[0] != R ||
-            (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
+        if (!w2 || (w2->type != kTypeBF16 && w2->type != kDsparkTypeQ8_0) || w2->shape.size() != 2 ||
+            w2->shape[0] != R || (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
             throw std::runtime_error(opt_.draft_model + ": markov_w2.weight is " + (w2 ? shape_of(*w2) : "missing"));
         const uint64_t v_src = w2->shape[1];
         f.payload(*w2);
-        const auto q8 = quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V);
+        const auto q8 = w2->type == kTypeBF16
+                            ? quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V)
+                            : copy_q8_0_padded(f.data(*w2), R, v_src, V);
         ck(cudaMemcpy(ds_fold_.p, q8.data(), q8.size(), cudaMemcpyHostToDevice), "the drafter");
         const TensorInfo* b2 = find("markov_w2.bias", kTypeF32, v_src, 1);
         f.payload(*b2);
@@ -2248,6 +2288,13 @@ Inkling2::Slot Inkling2::run_slot(int il, int i) const {
 // be cur.
 void Inkling2::control(const float* cur, const float* msg, const Ctrl& c, float* out, int n) {
     ink_cat_norm(cur, msg, cat_, n_embd_, n, st_);
+#if defined(STRATA_GPU_METAL)
+    // The batch GEMV reduces a 512-wide controller in a different order on M4.
+    if (rows_of_ && n > 1 && !all_cached()) {
+        for (int i = 0; i < n; ++i)
+            lin(c.down, cat_ + (size_t) i * c.down.n_in, ch_ + (size_t) i * c.down.n_out, 1);
+    } else
+#endif
     lin(c.down, cat_, ch_, n);
     if (n < kStageRows && c.gain.type == kTypeF32 && c.forget.type == kTypeF32 && c.gain.scale == 1.0f &&
         c.forget.scale == 1.0f) {
@@ -2462,6 +2509,22 @@ bool Inkling2::project(const Block& B, const float* const* x, int n, bool quanti
             m.count = c;
             if (w[i]->type != kTypeF32 && w[i]->type != kTypeBF16 &&
                 kernels::native_mmvq_many_rows_fits((int) w[i]->type, m, n_embd_, n)) {
+#if defined(STRATA_GPU_METAL)
+                // The Metal multi-row Q8_0 reduction can round differently
+                // from solo K09. The next Q8_1 quantization amplifies this
+                // difference in the loop. Use the solo reduction per slot.
+                if (rows_of_ && n > 1 && !all_cached() && w[i]->type == 8u) {
+                    const size_t stride = kernels::native_q8_1_bytes(n_embd_);
+                    for (int t = 0; t < n; ++t) {
+                        auto row = m;
+                        for (int j = 0; j < c; ++j) {
+                            row.x_q8_1[j] = (const uint8_t*) m.x_q8_1[j] + t * stride;
+                            row.y[j] = m.y[j] + (size_t) t * m.n_out[j];
+                        }
+                        kernels::native_mmvq_many((int) w[i]->type, row, n_embd_, st_);
+                    }
+                } else
+#endif
                 kernels::native_mmvq_many_rows((int) w[i]->type, m, n_embd_, n, st_);
                 continue;
             }
@@ -3911,7 +3974,14 @@ void Inkling2::slots_moved() {
 void Inkling2::route_by(const float* logits, const float* bias, int* ids, float* w, float* probs) const {
     float* pick = probs + n_expert_;
     for (int e = 0; e < n_expert_; ++e) {
-        probs[e] = 1.f / (1.f + std::exp(-logits[e]));
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        const float ex = std::exp(-logits[e]);
+#else
+        // Host and device expf can each differ by an ulp. Round the double
+        // exponential to float before adding 1, as in CUDA/HIP gate 5.
+        const float ex = (float) std::exp(-(double) logits[e]);
+#endif
+        probs[e] = 1.f / (1.f + ex);
         pick[e] = probs[e] + bias[e];
     }
     float sum = 0.f;
@@ -3931,13 +4001,43 @@ void Inkling2::route_by(const float* logits, const float* bias, int* ids, float*
     }
 }
 
+// Keep the solo doorbell policy. Opt in only for independent step() rows.
+// Prefill and verify windows must not suppress the host router copies.
+// Leave the default off until parity and a speedup are measured per backend.
+bool Inkling2::bell_on(int n) const {
+    if (n <= 1) return Engine::bell_on(n);
+    if (!inkling_bell_multi_ || !in_step_ || in_step_guesses_ || !Engine::bell_on(n)) return false;
+    // Across-row pruning and biased picks have different host policies.
+    if (opt_.tail_skip > 0 || opt_.skip_weight > 0.f || opt_.route_top > 0 ||
+        opt_.gpu_skip_weight > 0.f || opt_.gpu_route_top > 0 ||
+        opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f) return false;
+    // The generic Metal merge adds to fo_ only. A looped step needs the
+    // previous pass's f_conv and per-sequence state when deferring.
+#if defined(STRATA_GPU_METAL)
+    if (opt_.defer_rank >= 0) return false;
+#else
+    if (!bell_multi_ || ecard_) return false;
+    if (opt_.defer_rank >= 0 && n * n_used_ > kBellJobs) return false;
+#endif
+    return true;
+}
+
 bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
     // a few tokens (moe_card()) with --cache-bias pick by slots_moved()'s bias; a prompt batch as before
     const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
     if (cache_b_ && !is_batched && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
-    route_rows_card(n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w);
+    int gate = 1;
+#if defined(STRATA_GPU_METAL)
+    // Use the same sigmoid for opt-in solo and step(), including card picks
+    // handed to the host. Metal's gate 5 follows route_by's normalization.
+    if (inkling_bell_multi_ && !all_cached() && (n == 1 || in_step_)) gate = 5;
+#elif !defined(STRATA_GPU_SYCL)
+    // Solo decode and picks_like_alone() must agree even without the multi-row opt-in.
+    if (!all_cached() && (n == 1 || in_step_ || windowed_)) gate = 5;
+#endif
+    route_rows_card(n, gate, 1.f, bias, nullptr, true, w_scale_, ids, w);
     return true;
 }
 
