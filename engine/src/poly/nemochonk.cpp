@@ -77,27 +77,63 @@ constexpr int kHc = 3;
 /// written back to the float buffer before their lin() call.
 bool float_matrix(uint32_t type) { return type == kTypeF32 || type == kTypeBF16; }
 
-/// One launch for several Q8_0 projections sharing one already-quantized input (native_mmvq_many): the same bits
-/// as the separate lin() calls, when every matrix is plain Q8_0 of the same input width.
+/// One launch per quant family sharing one already-quantized input:
+///   - Q6_K (type 14) -> nemochonk::decode_q6k_many (RDNA3/4 Wave32 DPP + sudot4)
+///   - Q8_0 (type 8)  -> kernels::native_mmvq_many
+///   - remaining / F32 / BF16 / non-unit-scale -> run_one(*w, y)
 struct DecodeMat {
     const Dev* w;
     float* y;
 };
-bool decode_q8_many(int n_in, const DecodeMat* mats, int count, const void* xq, void* stream) {
-    if (count < 1 || count > 8 || !xq) return false;
-    kernels::NativeMmvqMany m{};
-    m.count = count;
+template <class RunOne>
+bool decode_mmvq_many(int n_in, const DecodeMat* mats, int count, const void* xq, void* stream, RunOne&& run_one) {
+    if (count < 2 || count > 8 || !xq) return false;
+    static const bool q6k_many_on = [] {
+        const char* v = std::getenv("STRATA_NEMO_Q6K_MANY");
+        return v == nullptr || v[0] != '0';
+    }();
+    constexpr uint32_t kTypeQ6K = 14;
+    nemochonk::Q6kMany q6{};
+    kernels::NativeMmvqMany q8{};
+    int rem_idx[8];
+    int n_rem = 0;
     for (int i = 0; i < count; ++i) {
         const Dev* w = mats[i].w;
-        if (!w || !w->p || w->type != kTypeQ8_0 || w->scale != 1.0f || w->n_in != n_in || w->n_out <= 0 || !mats[i].y)
-            return false;
-        m.w[i] = w->p;
-        m.x_q8_1[i] = xq;
-        m.y[i] = mats[i].y;
-        m.n_out[i] = w->n_out;
+        if (!w || !w->p || w->n_in != n_in || w->n_out <= 0 || !mats[i].y) return false;
+        if (q6k_many_on && w->type == kTypeQ6K && w->scale == 1.0f && q6.count < 6) {
+            const int k = q6.count++;
+            q6.w[k] = w->p;
+            q6.y[k] = mats[i].y;
+            q6.n_out[k] = w->n_out;
+            continue;
+        }
+        if (w->type == kTypeQ8_0 && w->scale == 1.0f && q8.count < 8) {
+            const int k = q8.count++;
+            q8.w[k] = w->p;
+            q8.x_q8_1[k] = xq;
+            q8.y[k] = mats[i].y;
+            q8.n_out[k] = w->n_out;
+            continue;
+        }
+        rem_idx[n_rem++] = i;
     }
-    if (!kernels::native_mmvq_many_fits((int) kTypeQ8_0, m, n_in)) return false;
-    kernels::native_mmvq_many((int) kTypeQ8_0, m, n_in, stream);
+    bool q6_ok = q6.count >= 2 && (n_in % 256) == 0;
+    bool q8_ok = q8.count >= 2 && kernels::native_mmvq_many_fits((int) kTypeQ8_0, q8, n_in);
+    if (!q6_ok && !q8_ok) return false;
+    if (q6_ok) {
+        if (!nemochonk::decode_q6k_many(q6, xq, n_in, stream)) {
+            q6_ok = false;
+            if (!q8_ok) return false;
+        }
+    }
+    if (q8_ok) kernels::native_mmvq_many((int) kTypeQ8_0, q8, n_in, stream);
+    // Run any matrices not covered by the fused launches above.
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = mats[i].w;
+        const bool in_q6 = q6_ok && q6k_many_on && w->type == kTypeQ6K && w->scale == 1.0f;
+        const bool in_q8 = q8_ok && w->type == kTypeQ8_0 && w->scale == 1.0f;
+        if (!in_q6 && !in_q8) run_one(*w, mats[i].y);
+    }
     return true;
 }
 
@@ -376,6 +412,8 @@ void Nemochonk::alloc_caches() {
         gqa_max_prompt_rows_ = max_rows;
         h_prompt_in_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt input");
         h_prompt_out_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt output");
+        if (n_expert_ > 0)
+            h_prompt_log_ = (float*) hmalloc(max_rows * (size_t) n_expert_ * sizeof(float), "nemochonk prompt router");
     }
     if (!gqa_inited_) {
         gqa_inited_ = true;
@@ -477,6 +515,7 @@ Nemochonk::~Nemochonk() {
     if (h_dec_cpu_) hfree(h_dec_cpu_);
     if (h_prompt_in_) hfree(h_prompt_in_);
     if (h_prompt_out_) hfree(h_prompt_out_);
+    if (h_prompt_log_) hfree(h_prompt_log_);
     if (gqa_desc_h_) hfree(gqa_desc_h_);
     if (gqa_h_stage_) hfree(gqa_h_stage_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
@@ -624,6 +663,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), nullptr, nullptr, xn_, nullptr, xq_, n_embd_,
                                 n, rms_eps_, st_);
     mark(0);
+    prompt_moe_queued_ = false;
     if (B.ffn == Ffn::kMoe && n == 1) {
         // The router logits and latent input depend only on the pre-mixer shortcut, so queue them before the mixer
         // and let the CPU route and run the uncached experts while the card runs the mixer and shared expert.
@@ -642,6 +682,21 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
            "router and latent");
         ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
         kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+    } else if (B.ffn == Ffn::kMoe && n >= 64 && moe_ev_ && h_prompt_log_ && h_prompt_in_ &&
+               (size_t) n <= gqa_max_prompt_rows_) {
+        // Prefill: queue router logits + latent_down + pinned D2H copies BEFORE the 10-15ms mixer so both host
+        // transfers finish while the GPU runs GDP/attention, making moe_ev_ wait ~0 ms in moe_ffn().
+        Layer& Lm = layers_[(size_t) il];
+        lin(Lm.gate_inp, shortcut_, rl_, n);
+        ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float), cudaMemcpyDeviceToHost,
+                           cs(st_)),
+           "prompt router");
+        lin(B.latent_down, shortcut_, latent_in_, n);
+        ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "prompt latent");
+        ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe prompt ready");
+        prompt_moe_queued_ = true;
     }
     if (B.mixer == Mixer::kGdp) {
         gdp_layer(B, il, n);
@@ -730,7 +785,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         {&B.wq, gdp_q_}, {&B.wk, gdp_k_}, {&B.wv, gdp_v_},
         {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_}, {&B.beta, gdp_beta_},
     };
-    if (!(n == 1 && decode_q8_many(n_embd_, proj, 6, xq_, st_))) {
+    auto run_flt = [&](const Dev& w, float* y) { lin(w, xn_, y, 1, xq_); };
+    if (!(n == 1 && decode_mmvq_many(n_embd_, proj, 6, xq_, st_, run_flt))) {
         lin(B.wq, xn_, gdp_q_, n, xq_);
         lin(B.wk, xn_, gdp_k_, n, xq_);
         lin(B.wv, xn_, gdp_v_, n, xq_);
@@ -790,7 +846,8 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     const DecodeMat attn_proj[5] = {
         {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
     };
-    const bool attn_batched = n == 1 && decode_q8_many(n_embd_, attn_proj, 5, xq_, st_);
+    auto run_flt = [&](const Dev& w, float* y) { lin(w, xn_, y, 1, xq_); };
+    const bool attn_batched = n == 1 && decode_mmvq_many(n_embd_, attn_proj, 5, xq_, st_, run_flt);
     if (!attn_batched) {
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
@@ -1002,6 +1059,28 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         return;
     }
+    // Router logits and latent input both depend only on the pre-mixer shortcut_: for n >= 64 they were already
+    // queued before the mixer in layer_head(); otherwise enqueue them before the shared expert.
+    const double rt0 = pmode ? nemo_now_ms() : 0.0;
+    const size_t ne = (size_t) n_expert_;
+    const size_t nl = (size_t) n * (size_t) latent_;
+    std::vector<float> hlog_fallback;
+    float* hlog_ptr = (h_prompt_log_ && (size_t) n <= gqa_max_prompt_rows_) ? h_prompt_log_ : nullptr;
+    if (!hlog_ptr) {
+        hlog_fallback.resize((size_t) n * ne);
+        hlog_ptr = hlog_fallback.data();
+    }
+    if (!prompt_moe_queued_) {
+        lin(L.gate_inp, shortcut_, rl_, n);
+        ck(cudaMemcpyAsync(hlog_ptr, rl_, (size_t) n * ne * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
+        lin(B.latent_down, shortcut_, latent_in_, n);
+        if (n >= 64)
+            ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+               "latent input");
+        if (moe_ev_) ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe prompt ready");
+    }
+    prompt_moe_queued_ = false;
+
     // Shared expert: ungated squared-ReLU, reads the post-mixer normed input (xn_).
     const double sh0 = pmode ? nemo_now_ms() : 0.0;
     lin(L.sh_up, xn_, h_, n, xq_);
@@ -1012,20 +1091,17 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         nemo_prof_add(14, nemo_now_ms() - sh0);
     }
 
-    // Router logits on the pre-mixer normed shortcut.
-    const double rt0 = pmode ? nemo_now_ms() : 0.0;
-    lin(L.gate_inp, shortcut_, rl_, n);
-    const size_t ne = (size_t) n_expert_;
-    std::vector<float> hlog((size_t) n * ne);
-    ck(cudaMemcpyAsync(hlog.data(), rl_, hlog.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
-    ck(cudaStreamSynchronize(cs(st_)), "router");
+    if (moe_ev_)
+        ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "moe prompt ready");
+    else
+        ck(cudaStreamSynchronize(cs(st_)), "router");
     const double rh0 = pmode ? nemo_now_ms() : 0.0;
     std::vector<int32_t> ids((size_t) n * (size_t) n_used_);
     std::vector<float> ws((size_t) n * (size_t) n_used_);
     const auto route_one = [&](int t) {
         static thread_local std::vector<float> tmp;
         if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
-        route(il, hlog.data() + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
+        route(il, hlog_ptr + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
               ws.data() + (size_t) t * n_used_, tmp.data());
     };
     if (workers_ && n >= 64)
@@ -1037,19 +1113,14 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         nemo_prof_add(27, nemo_now_ms() - rh0);
     }
 
-    lin(B.latent_down, shortcut_, latent_in_, n);
-
     if (n >= 64) {
         // Prompt batch: uncached experts run grouped on the CPU; VRAM-resident experts and a streamed subset of
         // the hot uncached experts run on the card through the int8/WMMA grouped GEMM (gemm_iq_i8_grouped),
         // in route chunks.  The streamed experts are copied from host RAM on a copy thread into a device staging
         // ring while the CPU computes the remaining low-use experts, overlapping PCIe with the CPU work.
-        const size_t nl = (size_t) n * (size_t) latent_;
         const double ex0 = pmode ? nemo_now_ms() : 0.0;
         float* lin_h = h_prompt_in_;
         float* lat_h = h_prompt_out_;
-        ck(cudaMemcpyAsync(lin_h, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
-        ck(cudaStreamSynchronize(cs(st_)), "latent input");
         const double cp0 = pmode ? nemo_now_ms() : 0.0;
         const bool use_gpu = gqa_on_ && gqa_layer_ok(L) && gqa_desc_ != nullptr &&
                              (size_t) n <= gqa_max_prompt_rows_ && (L.gu2() % 16) == 0 &&
@@ -1377,15 +1448,27 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                 copy_err = err;
                                 return;
                             }
-                            dma_inflight[buf] = false;
+                            dma_inflight[0] = dma_inflight[1] = false;
                         }
                         const size_t nt = std::min((size_t) copy_threads, cnt);
+                        static const bool use_read_file = [] {
+                            const char* v = std::getenv("STRATA_NEMO_READFILE");
+                            return v == nullptr || v[0] != '0';
+                        }();
                         auto fill_range = [&](size_t t0) {
                             for (size_t i = t0; i < cnt; i += nt) {
                                 const int e = copy_list[base + i].second;
+                                uint8_t* hdst = hbuf + i * gqa_slot_stride_;
+                                if (const uint8_t* p = pool_has(il, e)) {
+                                    std::memcpy(hdst, p, copy_bytes);
+                                    continue;
+                                }
                                 const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
                                 const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
-                                uint8_t* hdst = hbuf + i * gqa_slot_stride_;
+                                if (use_read_file &&
+                                    read_file(hdst, src_up, L.gu_bytes) &&
+                                    read_file(hdst + L.gu2(), src_dn, L.d_bytes))
+                                    continue;
                                 std::memcpy(hdst, src_up, L.gu_bytes);
                                 std::memcpy(hdst + L.gu2(), src_dn, L.d_bytes);
                             }
@@ -1466,6 +1549,57 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                          copy_elapsed.load(std::memory_order_relaxed), nemo_now_ms() - join_t0);
         if (copy_err != cudaSuccess) ck(copy_err, "streamed expert copy");
         for (int ci = n_res_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
+        // Promote hot streamed experts (already in GPU VRAM in gqa_stage_) directly into cold resident slots of the
+        // same layer via fast D2D copy (~8 us/expert). Subsequent prompt batches and the very first decode token then
+        // hit those hot experts directly in VRAM instead of re-streaming from disk/RAM.
+        static const bool promote_on = [] {
+            const char* v = std::getenv("STRATA_NEMO_PROMOTE");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (promote_on && any_stream && opt_.expert_swaps != 0 && !freeze_experts_ && !split_ &&
+            !L.slot.empty() && L.slot_bytes >= L.gu2() + L.d_bytes && gqa_stage_ != nullptr) {
+            const size_t copy_bytes = L.gu2() + L.d_bytes;
+            const size_t base_ui = (size_t) il * ne;
+            std::vector<std::pair<int64_t, int>> hot;
+            std::vector<std::pair<int64_t, int>> cold;
+            hot.reserve((size_t) n_selected_stream);
+            cold.reserve(256);
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t ui = base_ui + (size_t) e;
+                const bool busy = ui < coming_.size() && coming_[ui];
+                if (busy) continue;
+                const int64_t u = ui < use_.size() ? use_[ui] : 0;
+                if (L.slot[(size_t) e]) {
+                    cold.emplace_back(u, e);
+                } else if (s_slot_[(size_t) e] >= 0) {
+                    hot.emplace_back(u, e);
+                }
+            }
+            if (!hot.empty() && !cold.empty()) {
+                std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+                std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first < b.first : a.second < b.second;
+                });
+                const size_t lim = std::min(hot.size(), cold.size());
+                int promoted = 0;
+                for (size_t i = 0; i < lim; ++i) {
+                    if (hot[i].first <= cold[i].first) break;
+                    const int he = hot[i].second;
+                    const int ve = cold[i].second;
+                    uint8_t* dst = L.slot[(size_t) ve];
+                    const uint8_t* src = (const uint8_t*) gqa_stage_ + (size_t) s_slot_[(size_t) he] * gqa_slot_stride_;
+                    ck(cudaMemcpyAsync(dst, src, copy_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "prompt promote");
+                    L.slot[(size_t) ve] = nullptr;
+                    L.slot[(size_t) he] = dst;
+                    slots_table_dirty_ = true;
+                    ++promoted;
+                }
+                if (route_stats && promoted > 0)
+                    std::fprintf(stderr, "nemo promote il=%d promoted=%d\n", il, promoted);
+            }
+        }
         if (n_total_chunks > 0) {
             if (cpu_any) {
                 ck(cudaMemcpyAsync(gqa_cpu_dev_, lat_h, nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),

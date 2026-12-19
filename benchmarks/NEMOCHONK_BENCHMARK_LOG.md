@@ -37,3 +37,22 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
 | + `--expert-swaps 128` | 106.3 | +110.9% | 20.58 | -1.2% | 4,041 (9.1 GiB) | 97.6% | 1,601 | 33.52 |
 | + `STAGE_MB=256` (smaller ring, +110 experts) | **107.2** | **+112.7%** | 21.20 | +1.8% | **4,131 (9.3 GiB)** | 96.9% | 1,603 | 33.11 |
 | + `--ram-experts-mib -1` (no hot RAM cap) | 104.3 | +106.9% | 10.21 | -51.0% | 4,114 (9.2 GiB) | 96.9% | 1,595 | 40.96 |
+
+## Phase 1 - Round 2 (Basis Sweep: 1k / 4k / 8k / 16k / 32k)
+
+- **Date:** 2026-12-19T12:57:26+01:00
+- **Git commit:** `47076d26f3eae805e1acc2cf1856abadc13ba333` (`feature/gfx1200-optims`) — `[Engine] nemochonk: sort streamed expert copies and double-buffer via pinned parallel staging`
+- **Engine:** `build-rocm-win/strata-poly.exe`
+- **Args:** `--model "D:\40-49 Assets\44 AI Models\Mistral5\NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf" --max-context 16384 (20480 for 16k, 36864 for 32k) --max-new 128 --threads 8 --vram-reserve-mib 384`
+- **Env overrides (sweet spot):** `STRATA_NEMO_STREAM_MIN_USES=4, STRATA_COLD_POOL=1, STRATA_WDDM_MARGIN_MIB=384` (`STRATA_NEMO_COPY_OPT=1` default)
+- **Prompts:** BOS (`1`) + first `N-1` tokens of `prompt_tail_4096.txt` (1k), `prompt_tail_8192.txt` (4k), `prompt_tail_16384.txt` (8k), `prompt_tail_32768.txt` (16k), `prompt_tail_65536.txt` (32k), greedy `--max-new 128`
+
+| Context | Prompt Tokens | Prefill (tok/s) | vs R1 (1k) | Decode (tok/s) | vs R1 (1k) | VRAM Experts | VRAM Hit | Swaps | Load (s) | Wall (s) | Output Hash |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1k | 1,024 | **102.8** | +104.0% | **20.88** | +0.3% | 3,703 (8.3 GiB) | 97.5% | 1,625 | 15.2 | 33.17 | `1a3c9f54ffbf694e` |
+| 4k | 4,096 | **224.4** | — | **20.25** | — | 3,638 (8.2 GiB) | 98.8% | 1,801 | 15.1 | 41.66 | `25281ec353c91fe8` |
+| 8k | 8,192 | **284.9** | — | **17.48** | — | 3,879 (8.7 GiB) | 99.1% | 1,736 | 15.2 | 53.68 | `b8df2beb3dca9586` |
+| 16k | 16,384 | **327.6** | — | **18.81** | — | 3,852 (8.6 GiB) | 99.3% | 1,742 | 15.7 | 74.76 | `facfce7cb8891d8f` |
+| 32k | 32,768 | **366.3** | — | **14.53** | — | 3,864 (8.7 GiB) | 99.4% | 1,633 | 16.3 | 116.97 | `278f3f44a72d4291` |
+
+*(8k triggered 2 live VRAM pressure guard shrinks: `arena 8640 → 8384 MiB`; 16k triggered 3: `arena 8512 → 8320 MiB`; 32k triggered 3: `arena 8000 → 7296 MiB`.)*

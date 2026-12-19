@@ -146,7 +146,7 @@ private:
     size_t gqa_off_bounds_ = 0, gqa_off_at_up_ = 0, gqa_off_at_down_ = 0, gqa_off_tok_ = 0, gqa_off_w_ = 0,
            gqa_off_tok_off_ = 0, gqa_off_pos_idx_ = 0, gqa_off_pos_w_ = 0;
     size_t gqa_desc_chunk_bytes_ = 0, gqa_desc_bytes_ = 0, gqa_max_chunks_ = 0;
-    float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr;   // pinned prompt input/output staging
+    float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr, *h_prompt_log_ = nullptr;   // pinned prompt staging
     std::vector<CpuExpert> prompt_ce_;
     std::vector<int> g_counts_, g_off_, g_cursor_, g_tok_count_, g_tok_cursor_, g_ch_exp_, g_ch_cnt_;
     std::vector<int32_t> g_all_exp_, g_all_tok_, g_grouped_tok_, g_all_w_;   // g_all_w_ bits of float
@@ -168,6 +168,7 @@ private:
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
+    bool prompt_moe_queued_ = false;
 };
 
 }  // namespace strata::poly

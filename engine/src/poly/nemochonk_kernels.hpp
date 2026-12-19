@@ -126,4 +126,14 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
             int top_k, int dense_rows, int64_t pos, int rows, int n_head, int head_dim, float scale, float* out,
             float* partial, void* stream);
 
+/// Multi-matrix Q6_K x Q8_1 decode GEMV (1..6 matrices sharing one quantized input xq) using Wave32 DPP + sudot4
+/// on RDNA3/RDNA4 HIP. Returns true if launched, false if unsupported on the current backend/shape.
+struct Q6kMany {
+    const void* w[6];
+    float* y[6];
+    int n_out[6];
+    int count;
+};
+bool decode_q6k_many(const Q6kMany& m, const void* xq, int n_in, void* stream);
+
 }  // namespace strata::poly::nemochonk

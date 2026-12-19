@@ -1475,4 +1475,113 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
     check_launch("attend");
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+struct NemoQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(NemoQ81) == 36);
+
+__device__ __forceinline__ float nemo_wsum32_dpp(float v) {
+#define NEMO_DPP6(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += NEMO_DPP6(v, 0x161);
+    v += NEMO_DPP6(v, 0x162);
+    v += NEMO_DPP6(v, 0x164);
+    v += NEMO_DPP6(v, 0x168);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#undef NEMO_DPP6
+    return v;
+}
+
+__device__ __forceinline__ int nemo_dot4_s8(int w, int a, int acc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, w, true, a, acc, false);
+#else
+    return __builtin_amdgcn_sdot4(w, a, acc, false);
+#endif
+}
+
+struct Q6kManyDev {
+    const uint8_t* w[6];
+    float* y[6];
+    int first[7];
+    int count;
+};
+
+__global__ void __launch_bounds__(256) decode_q6k_many_kernel(Q6kManyDev m, const NemoQ81* __restrict__ x, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int g = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (g >= m.first[m.count]) return;
+    int mi = 0;
+#pragma unroll
+    for (int k = 1; k < 6; ++k)
+        if (k < m.count && g >= m.first[k]) mi = k;
+    const int row = g - m.first[mi];
+    const uint8_t* w = m.w[mi];
+    float* y = m.y[mi];
+    constexpr int QK = 256;
+    constexpr int BB_Q6K = 210;
+    const int nsb = n_in / QK;
+    const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb = n * 4 + qd, xi = l >> 2;
+    const int hs = 2 * qd, ns = (qd >= 2) ? 4 : 0;
+    float acc = 0.0f;
+    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+        const uint32_t l0 = *reinterpret_cast<const uint32_t*>(b + ql_off);
+        const uint32_t l1 = *reinterpret_cast<const uint32_t*>(b + ql_off + 4);
+        const uint32_t h0 = *reinterpret_cast<const uint32_t*>(b + qh_off);
+        const uint32_t h1 = *reinterpret_cast<const uint32_t*>(b + qh_off + 4);
+        const int sc = (int) (int8_t) b[sc_off];
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
+        const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
+        const int w0 = (int) ((((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w1 = (int) ((((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const float ds = d * (float) sc;
+        const NemoQ81* xb8 = x + sb * 8 + xb;
+        const int* q = reinterpret_cast<const int*>(xb8->qs) + xi;
+        int s = nemo_dot4_s8(w0, q[0], 0);
+        s = nemo_dot4_s8(w1, q[1], s);
+        acc = fmaf(ds * __low2float(xb8->ds), (float) s, acc);
+    }
+    const float v = nemo_wsum32_dpp(acc);
+    if (lane == 0) y[row] = v;
+}
+
+}  // namespace
+#endif
+
+bool decode_q6k_many(const Q6kMany& m, const void* xq, int n_in, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (m.count < 1 || m.count > 6 || !xq || n_in <= 0 || (n_in % 256) != 0) return false;
+    Q6kManyDev d{};
+    d.count = m.count;
+    int total = 0;
+    for (int i = 0; i < m.count; ++i) {
+        if (!m.w[i] || !m.y[i] || m.n_out[i] <= 0) return false;
+        d.w[i] = static_cast<const uint8_t*>(m.w[i]);
+        d.y[i] = m.y[i];
+        d.first[i] = total;
+        total += m.n_out[i];
+    }
+    d.first[m.count] = total;
+    const unsigned blocks = (unsigned) ((total + 7) / 8);
+    decode_q6k_many_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(d, static_cast<const NemoQ81*>(xq), n_in);
+    check_launch("decode_q6k_many");
+    return true;
+#else
+    (void) m, (void) xq, (void) n_in, (void) stream;
+    return false;
+#endif
+}
+
 }  // namespace strata::poly::nemochonk
