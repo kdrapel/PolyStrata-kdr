@@ -157,7 +157,8 @@ private:
     // computes the low-use experts; the card runs the streamed experts through the same grouped int8 GEMM.
     void* gqa_stage_ = nullptr;
     void* gqa_copy_st_ = nullptr;
-    size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0;
+    void* gqa_h_stage_ = nullptr;
+    size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0, gqa_h_stage_slots_ = 0;
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;
     bool stream_on_ = true;
