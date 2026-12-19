@@ -115,3 +115,33 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
 - **20-token A/B** (`--max-context 16384 --prompt-batch 1024 --max-new 32 --threads 8 --vram-reserve-mib 384`, `STRATA_NEMO_STREAM_MIN_USES=4 STRATA_COLD_POOL=1 STRATA_WDDM_MARGIN_MIB=128`):
   - `STRATA_NEMO_PROMPT_MIN_N=64` (old): **`1.8 tok/s`** prefill, **`13.36 tok/s`** decode, `57.5%` VRAM hit, `756` swaps, hash `92b8d260c3523340`
   - `STRATA_NEMO_PROMPT_MIN_N=2` (new): **`27.0 tok/s`** prefill (**15.0×**), **`22.52 tok/s`** decode (**+68.6%**), `94.5%` VRAM hit, `274` swaps (**-63.8%**), hash `92b8d260c3523340` (bit-exact)
+
+---
+
+## Phase 1 — Round 5 (Lossless `--lookup 3` Speculative Decoding with GDP Rollback)
+
+- **Branch / Base:** `feature/gfx1200-optims` (on top of `6be9ef020`, pending commit)
+- **Code changes (`engine/src/poly/nemochonk.cpp` only — 0-byte diff on upstream Strata core):**
+  1. **Opt-in `--window 2..4`:** replaces hardcoded `opt_.window = 1` with `STRATA_NEMO_LOOKUP=1` / explicit `--window N` (capped at 4; default path stays `window = 1` with 0 snapshot VRAM).
+  2. **Alias-safe two-pass GDP state snapshotting in `Nemochonk::gdp_layer()`:** when `n > 1 && snap_bits_ != 0 && snap_at_ != nullptr`, runs `gdp_conv3_silu_decode` token-by-token (saving `conv_state` snapshots) followed by `l2_norm_rows`, then `gdp_recurrence` token-by-token (saving `gdp_state` snapshots) so `gdp_q_/gdp_k_/gdp_v_` are dead before `gdp_o_` is written.
+  3. **`recent_` tracking in `Nemochonk::moe_ffn()`** during `windowed_` MoE verify steps so async swap ranking stays warm.
+- **Verification & Measurements:**
+  - **4k standard benchmark** (`--prompt-batch 1024 --window 4 --lookup 3`, `STRATA_WDDM_MARGIN_MIB=128`, `4,209` cached experts / `9.4 GiB`):
+    - Prefill: **`331.7 tok/s`** | Decode: **`110.91 tok/s`** (**4.4×** vs R4 `25.21 tok/s`) | Acceptance: **`117 of 117`** guessed tokens right | Swaps: **`4`** (vs `361`) | Wall: **`26.82 s`** | Output hash: **`25281ec353c91fe8`** (bit-exact vs R2/R3/R4).
+  - **C# code refactoring A/B** (`193` prompt tokens, `192` generated, `--prompt-batch 1024 --vram-reserve-mib 256`):
+    - `--window 1`: `15.11 tok/s` (`91.9%` VRAM hit, `1,579` swaps)
+    - `--window 4 --lookup 3`: **`16.58 tok/s`** (**+9.7%**, `95.8%` VRAM hit, **`63 of 121`** guessed tokens right / 52% acceptance, first `171/192` tokens bit-identical through repeated GDP rollbacks; single FP32-GEMM vs Q8_1-MMVQ tie-break at token `171`).
+  - **Opt-in standalone MTP (`--draft-model`) support** (`blk.40` single-stream sparse-attention + latent-MoE in `nemochonk.{hpp,cpp}`):
+    - Pure MTP (`--lookup 0`) on C# refactor (`193` prompt, `192` gen): **`18.76 tok/s`** (+24.2% vs `--window 1`), **`133/165` (`80.6%`)** accepted, bit-exact hash `26fd02868a0441e6`.
+    - Left opt-in (disabled in 16 GB live profile because `blk.40` + 512 extra experts consumed ~760 main-trunk VRAM slots under tight 16 GB WDDM budget).
+  - **Cold prefill overflow `read_file()` batching (`STRATA_NEMO_PREFILL_READFILE=1`, default `1`):**
+    - Splits `prompt_ce_` into hot RAM (`pool_has`, overlapped with `copy_thr`) and cold disk overflow experts read via `CopyPool` + `read_file()` in 16-slot `gqa_h_stage_` batches (zero 4 KiB Windows mmap faults).
+    - Realistic C# code-review benchmark (`290` prompt, `256` gen, `--max-context 65536 --prompt-batch 1024 --ram-experts-mib 2048`): **`6.7–7.7 tok/s` → `27.9–30.7 tok/s`** (**4.0–4.2× faster cold prefill**, wall `76.76 s → 47.09 s`); live `opencode` cold 268-token turn dropped from **`40.7 s` (`6.5 tok/s`) → `9.1 s` (`29.4 tok/s`)** (**4.5× faster**).
+  - **RDNA4 `gfx1200` 16-lane LDS `Q6_K` decode kernel (`STRATA_NEMO_Q6K_V2=1`, default `1`):**
+    - `decode_q6k_many_v2_kernel` in `nemochonk_kernels.cu`: 16 lanes/row (2 rows/wave32, 8 rows/block), LDS-cached `Q8_1` input `x`, zero redundant `ql`/`qh` loads, 4-step DPP reduction.
+    - `STRATA_NEMO_PROFILE=1`: `gdp_proj` `0.3239 → 0.3139 ms/layer` (-3.1%), 100% bit-exact on deterministic 1k (`EXACT_MATCH: True`).
+  - **Direct decode promotion (`STRATA_NEMO_DECODE_PROMOTE=1`, default `1`):**
+    - Stream-ordered H2D promotion straight from pinned `gqa_h_stage_` into cold `L.slot` entries (up to 2/layer/token, preferring lowest arena address) after `STRATA_NEMO_DECODE_READFILE=1`.
+    - Realistic C# code-review A/B (`290` prompt, `256` gen, non-MTP live profile, `4.5–4.7 GiB` held by other programs):
+      - `DECODE_PROMOTE=0`: `26.5 tok/s` prefill, **`10.00 tok/s`** decode, `81.8%` VRAM hit, `2,323` async swaps, `54.75 s` wall.
+      - `DECODE_PROMOTE=1`: `28.7 tok/s` prefill, **`15.22 tok/s`** decode (**+52.2%**), **`90.5%`** VRAM hit (+8.7 pts), **`876`** async swaps (**-62.3%**), **`44.73 s`** wall (-10.0 s).

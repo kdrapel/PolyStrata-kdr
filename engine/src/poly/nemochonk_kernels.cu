@@ -1557,6 +1557,86 @@ __global__ void __launch_bounds__(256) decode_q6k_many_kernel(Q6kManyDev m, cons
     if (lane == 0) y[row] = v;
 }
 
+__device__ __forceinline__ float nemo_wsum16_dpp(float v) {
+#define NEMO_DPP16(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += NEMO_DPP16(v, 0x161);
+    v += NEMO_DPP16(v, 0x162);
+    v += NEMO_DPP16(v, 0x164);
+    v += NEMO_DPP16(v, 0x168);
+#undef NEMO_DPP16
+    return v;
+}
+
+__device__ __forceinline__ int nemo_q6k_pack4(uint32_t lo, uint32_t hi) {
+    return (int) ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+// 16 lanes/row (2 rows/wave32, 4 waves = 8 rows/block) + LDS-cached Q8_1 input x:
+// reads every byte of Q6_K ql (128 B) and qh (64 B) ONCE with zero redundant loads across lanes.
+__global__ void __launch_bounds__(128) decode_q6k_many_v2_kernel(Q6kManyDev m, const NemoQ81* __restrict__ x, int n_in) {
+    __shared__ NemoQ81 sx[128];
+    const int tid = threadIdx.x;
+    const int nb = n_in >> 5;
+    if (tid < nb) sx[tid] = x[tid];
+    __syncthreads();
+
+    const int sub = tid >> 4;
+    const int tid16 = tid & 15;
+    const int g = blockIdx.x * 8 + sub;
+    if (g >= m.first[m.count]) return;
+    int mi = 0;
+#pragma unroll
+    for (int k = 1; k < 6; ++k)
+        if (k < m.count && g >= m.first[k]) mi = k;
+    const int row = g - m.first[mi];
+    const uint8_t* w = m.w[mi];
+    float* y = m.y[mi];
+    constexpr int QK = 256;
+    constexpr int BB_Q6K = 210;
+    const int nsb = n_in / QK;
+    const int n = tid16 >> 3;
+    const int l = (tid16 & 7) * 4;
+    const int ql_a_off = n * 64 + l;
+    const int ql_b_off = ql_a_off + 32;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4);
+    const int xi = l >> 2;
+    const int xb_base = n * 4;
+    float acc = 0.0f;
+    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+        const uint32_t qla = *reinterpret_cast<const uint32_t*>(b + ql_a_off);
+        const uint32_t qlb = *reinterpret_cast<const uint32_t*>(b + ql_b_off);
+        const uint32_t qhv = *reinterpret_cast<const uint32_t*>(b + qh_off);
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const int sc0 = (int) (int8_t) b[sc_off];
+        const int sc1 = (int) (int8_t) b[sc_off + 2];
+        const int sc2 = (int) (int8_t) b[sc_off + 4];
+        const int sc3 = (int) (int8_t) b[sc_off + 6];
+        const int w0 = nemo_q6k_pack4(qla & 0x0f0f0f0fu, (qhv & 0x03030303u) << 4);
+        const int w1 = nemo_q6k_pack4(qlb & 0x0f0f0f0fu, ((qhv >> 2) & 0x03030303u) << 4);
+        const int w2 = nemo_q6k_pack4((qla >> 4) & 0x0f0f0f0fu, ((qhv >> 4) & 0x03030303u) << 4);
+        const int w3 = nemo_q6k_pack4((qlb >> 4) & 0x0f0f0f0fu, ((qhv >> 6) & 0x03030303u) << 4);
+        const NemoQ81* xb0 = sx + sb * 8 + xb_base;
+        const int q0 = reinterpret_cast<const int*>(xb0[0].qs)[xi];
+        const int q1 = reinterpret_cast<const int*>(xb0[1].qs)[xi];
+        const int q2 = reinterpret_cast<const int*>(xb0[2].qs)[xi];
+        const int q3 = reinterpret_cast<const int*>(xb0[3].qs)[xi];
+        const int s0 = nemo_dot4_s8(w0, q0, 0);
+        const int s1 = nemo_dot4_s8(w1, q1, 0);
+        const int s2 = nemo_dot4_s8(w2, q2, 0);
+        const int s3 = nemo_dot4_s8(w3, q3, 0);
+        acc = fmaf(d * (float) sc0 * __low2float(xb0[0].ds), (float) s0, acc);
+        acc = fmaf(d * (float) sc1 * __low2float(xb0[1].ds), (float) s1, acc);
+        acc = fmaf(d * (float) sc2 * __low2float(xb0[2].ds), (float) s2, acc);
+        acc = fmaf(d * (float) sc3 * __low2float(xb0[3].ds), (float) s3, acc);
+    }
+    const float v = nemo_wsum16_dpp(acc);
+    if (tid16 == 0) y[row] = v;
+}
+
 }  // namespace
 #endif
 
@@ -1575,7 +1655,17 @@ bool decode_q6k_many(const Q6kMany& m, const void* xq, int n_in, void* stream) {
     }
     d.first[m.count] = total;
     const unsigned blocks = (unsigned) ((total + 7) / 8);
-    decode_q6k_many_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(d, static_cast<const NemoQ81*>(xq), n_in);
+    static const bool q6k_v2 = [] {
+        const char* v = std::getenv("STRATA_NEMO_Q6K_V2");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (q6k_v2 && n_in <= 4096) {
+        decode_q6k_many_v2_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            d, static_cast<const NemoQ81*>(xq), n_in);
+    } else {
+        decode_q6k_many_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            d, static_cast<const NemoQ81*>(xq), n_in);
+    }
     check_launch("decode_q6k_many");
     return true;
 #else
