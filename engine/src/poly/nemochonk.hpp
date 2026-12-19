@@ -11,12 +11,14 @@
 #include "engine.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace strata::poly {
 
 class Nemochonk final : public Engine {
 public:
+    Nemochonk();
     ~Nemochonk() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
@@ -167,6 +169,8 @@ private:
     std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
+    struct CopyPool;
+    std::unique_ptr<CopyPool> copy_pool_;
     bool caches_ready_ = false;
     bool prompt_moe_queued_ = false;
 };

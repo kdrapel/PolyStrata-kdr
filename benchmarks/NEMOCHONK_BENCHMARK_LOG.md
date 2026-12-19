@@ -79,3 +79,31 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
 | 32k | 32,768 | **433.8** | **+18.4%** | **16.95** | **+16.7%** | 3,947 (8.9 GiB) | 99.6% | **321** | -80.3% | 103.61 | `278f3f44a72d4291` |
 
 *(Every single output hash from 1k to 32k is bit-identical to Round 2. Peak single-point 1k decode observed with `--prompt-batch 1024`: `23.00 tok/s`, and 8k decode with `STRATA_NEMO_STAGE_MB=256`: `24.41 tok/s`.)*
+
+---
+
+## Phase 1 — Round 4 (Lossless Prefill I/O, Decode ReadFile & Scratch Aliasing)
+
+- **Branch / Base:** `feature/gfx1200-optims` (on top of `fab099b34`, pending commit)
+- **Code changes (`engine/src/poly/nemochonk.{hpp,cpp}` only — 0-byte diff on upstream Strata core):**
+  1. **Low-address victim preference in `STRATA_NEMO_PROMOTE`:** promoted hot experts land at the front of `arena_` so they survive `shrink_cache()` tail evictions.
+  2. **Earlier `copy_thr` launch:** starts streaming cold misses immediately once `copy_list` is built, overlapping I/O with route grouping, chunk building, descriptor upload, and resident GPU launches.
+  3. **Lock-free `pool_has(il, e)` fast-path** in decode `dec_cpu_` and prefill `prompt_ce_`.
+  4. **Mixer scratch aliasing (`STRATA_NEMO_SCRATCH_UNION=1`):** aliases mutually exclusive GDP (`gdp_*`) and Attention (`q_, k_, v_, att_, idx_*, sel_, att_part_, score_`) scratch buffers and aliases `gdp_o_/gdp_out_` with dead `gdp_q_/gdp_k_/gdp_v_` (+50 initial VRAM experts: `3,954 → 4,004`, `9.0 GiB`).
+  5. **Persistent 8-thread `CopyPool` + 16-slot pinned bounce ring (`STRATA_NEMO_COPY_THREADS=8`, `STRATA_NEMO_HSTAGE_SLOTS=16`) + `STRATA_NEMO_STREAM_COLD=1`:** eliminates thousands of per-batch `CreateThread`/`CreateFileA`/`CloseHandle` syscalls inside `read_file()`'s thread-local handle cache and absorbs cold non-`pool_has` low-use experts into spare `gqa_stage_` slots instead of stalling `cpu_experts` on 4 KiB Windows mmap faults.
+  6. **Decode cold-miss `read_file()` staging (`STRATA_NEMO_DECODE_READFILE=1`):** reads cold decode misses (`!pool_has`) sequentially via `read_file()` into the idle pinned `gqa_h_stage_` bounce buffer (parallelized via `CopyPool` when >1 miss), eliminating 4 KiB mmap stalls during decode.
+  7. **Single-matrix `Q6_K` decode routing (`STRATA_NEMO_Q6K_SINGLE=1`):** routes `B.wo`, `L.sh_up`, `L.sh_down`, `B.ffn_up`, `B.ffn_down` through `decode_q6k_many` (neutral on 8k: `29.34` vs `29.33 tok/s`).
+- **Back-to-back A/B verifications (4k, `--prompt-batch 2048`, Brave closed, `other programs hold 1,062 MiB`, `4,004` cached experts):**
+  - Prefill I/O (`STREAM_COLD=1, COPY_THREADS=8, HSTAGE_SLOTS=16` vs `0 / 4 / 8`): **`375.4` vs `217.0 tok/s`** (**+73.0%**).
+  - Decode `read_file` (`STRATA_NEMO_DECODE_READFILE=1` vs `0`): **`24.70` vs `20.19 tok/s`** (**+22.3%**).
+- **Clean 1k–32k Milestone Sweep** (`--prompt-batch 2048 --vram-reserve-mib 384`, `STRATA_NEMO_STREAM_MIN_USES=4 STRATA_COLD_POOL=1 STRATA_WDDM_MARGIN_MIB=384`, Brave closed, `other programs hold 1,062 MiB`, `4,004` initial cached experts / `9.0 GiB`):
+
+| Context | Prefill (tok/s) | Decode (tok/s) | VRAM Hit | Swaps | Wall (s) | R4 vs R2 (Pref / Dec) | R4 vs R3 (Pref / Dec) | Output Hash |
+|---|---|---|---|---|---|---|---|---|
+| **1,024** | **197.3** | **31.21** | 99.4% | 346 | 29.05 | +91.9% / +49.5% | +242.5% / +41.7% | `1a3c9f54ffbf694e` |
+| **4,096** | **526.3** | **25.21** | 99.7% | 361 | 32.85 | +134.5% / +24.5% | +168.1% / +15.1% | `25281ec353c91fe8` |
+| **8,192** | **566.3** | **29.38** | 99.8% | 445 | 38.60 | +98.8% / +68.1% | +136.2% / +22.5% | `b8df2beb3dca9586` |
+| **16,384** | **635.2** | **23.41** | 99.9% | 452 | 50.77 | +93.9% / +24.5% | +89.8% / +9.8% | `facfce7cb8891d8f` |
+| **32,768** | **637.7** | **20.23** | 99.8% | 313 | 77.24 | +74.1% / +39.2% | +47.0% / +19.4% | `278f3f44a72d4291` |
+
+*(All 5 output hashes from 1k to 32k are 100% bit-exact lossless matches against Round 1/2/3.)*

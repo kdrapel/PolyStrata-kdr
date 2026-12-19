@@ -16,9 +16,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -484,7 +487,12 @@ void Nemochonk::alloc_caches() {
                         stage_slot_exp_.assign(slots, -1);
                         stage_slot_epoch_.assign(slots, -1);
                         try {
-                            const size_t h_slots = std::min<size_t>(8, slots);
+                            static const size_t want_h_slots = [] {
+                                const char* v = std::getenv("STRATA_NEMO_HSTAGE_SLOTS");
+                                const int s = v ? std::atoi(v) : 16;
+                                return (size_t) std::max(2, std::min(64, s));
+                            }();
+                            const size_t h_slots = std::min<size_t>(want_h_slots, slots);
                             if (h_slots >= 2) {
                                 gqa_h_stage_ = hmalloc(h_slots * stride, "nemochonk prompt pinned bounce", true);
                                 gqa_h_stage_slots_ = h_slots;
@@ -508,7 +516,83 @@ void Nemochonk::alloc_caches() {
 #endif
 }
 
+struct Nemochonk::CopyPool {
+    std::vector<std::thread> threads;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::function<void(size_t)> fn;
+    std::atomic<size_t> next{0};
+    size_t count = 0;
+    uint64_t epoch = 0;
+    size_t active = 0;
+    bool stop = false;
+
+    explicit CopyPool(int n_workers) {
+        const int nw = std::max(0, n_workers);
+        threads.reserve((size_t) nw);
+        for (int i = 0; i < nw; ++i) {
+            threads.emplace_back([this]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || epoch != seen; });
+                        if (stop) return;
+                        seen = epoch;
+                    }
+                    for (;;) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        fn(idx);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~CopyPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& th : threads)
+            if (th.joinable()) th.join();
+    }
+
+    void run(size_t n_tasks, std::function<void(size_t)> task) {
+        if (n_tasks == 0) return;
+        if (n_tasks == 1 || threads.empty()) {
+            for (size_t i = 0; i < n_tasks; ++i) task(i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = std::move(task);
+            count = n_tasks;
+            next.store(0, std::memory_order_relaxed);
+            active = threads.size();
+            ++epoch;
+        }
+        cv_work.notify_all();
+        for (;;) {
+            const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n_tasks) break;
+            fn(idx);
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return active == 0; });
+    }
+};
+
+Nemochonk::Nemochonk() = default;
+
 Nemochonk::~Nemochonk() {
+    copy_pool_.reset();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (moe_ev_) cudaEventDestroy((cudaEvent_t) moe_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
@@ -529,19 +613,32 @@ void Nemochonk::assign_scratch() {
     const size_t e = (size_t) n_embd_;
     auto fb = [&](size_t count) { return fbuf(count); };
     shortcut_ = fb(n * e);
+    static const bool scratch_union = [] {
+        const char* v = std::getenv("STRATA_NEMO_SCRATCH_UNION");
+        return v == nullptr || v[0] != '0';
+    }();
+    const size_t mixer_start = scratch_at_;
+    size_t mixer_end = mixer_start;
     if (n_gdp_ > 0) {
+        if (scratch_union) scratch_at_ = mixer_start;
         const size_t h = (size_t) gdp_heads_, d = (size_t) gdp_dim_, v = (size_t) gdp_v_dim_, r = (size_t) gdp_r_;
-        gdp_q_ = fb(n * h * d);
-        gdp_k_ = fb(n * r * h * d);
-        gdp_v_ = fb(n * r * h * v);
         gdp_conv_ = fb(n * (size_t) gdp_channels_);
         gdp_gate_ = fb(n * h * v);
         gdp_alpha_ = fb(n * h);
         gdp_beta_ = fb(n * r * h);
+        const size_t qkv_start = scratch_at_;
+        gdp_q_ = fb(n * h * d);
+        gdp_k_ = fb(n * r * h * d);
+        gdp_v_ = fb(n * r * h * v);
+        const size_t qkv_end = scratch_at_;
+        if (scratch_union) scratch_at_ = qkv_start;
         gdp_o_ = fb(n * h * v);
         gdp_out_ = fb(n * h * v);
+        if (scratch_union && scratch_at_ < qkv_end) scratch_at_ = qkv_end;
+        if (scratch_at_ > mixer_end) mixer_end = scratch_at_;
     }
     if (has_attn_) {
+        if (scratch_union) scratch_at_ = mixer_start;
         const size_t hd = (size_t) n_head_attn_ * (size_t) head_dim_;
         const size_t kvd = (size_t) n_kv_attn_ * (size_t) head_dim_;
         q_ = fb(n * hd);
@@ -555,7 +652,9 @@ void Nemochonk::assign_scratch() {
         att_part_ = fb((size_t) n_head_attn_ * 32 * ((size_t) head_dim_ + 2));
         score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, 16));
         score_ = fb((size_t) score_rows_ * (size_t) opt_.max_context);
+        if (scratch_at_ > mixer_end) mixer_end = scratch_at_;
     }
+    if (scratch_union) scratch_at_ = mixer_end;
     if (n_moe_ > 0) {
         latent_in_ = fb(n * (size_t) latent_);
         latent_out_ = fb(n * (size_t) latent_);
@@ -746,18 +845,34 @@ void Nemochonk::output_rows(int first, int rows, float* h) {
     }
 }
 
+static bool try_decode_q6k_one(const Dev& w, float* y, const void* xq, void* st) {
+    static const bool q6k_single = [] {
+        const char* v = std::getenv("STRATA_NEMO_Q6K_SINGLE");
+        return v == nullptr || v[0] != '0';
+    }();
+    constexpr uint32_t kTypeQ6K = 14;
+    if (!q6k_single || !xq || !w.p || w.type != kTypeQ6K || w.scale != 1.0f || w.n_out <= 0 || (w.n_in % 256) != 0)
+        return false;
+    nemochonk::Q6kMany qm{};
+    qm.w[0] = w.p;
+    qm.y[0] = y;
+    qm.n_out[0] = w.n_out;
+    qm.count = 1;
+    return nemochonk::decode_q6k_many(qm, xq, w.n_in, st);
+}
+
 void Nemochonk::dense_ffn(const Block& B, int il, int n) {
     (void) il;
     const bool prof = nprof().mode == 1;
     double t0 = prof ? nemo_now_ms() : 0.0;
-    lin(B.ffn_up, xn_, h_, n, xq_);
+    if (!(n == 1 && try_decode_q6k_one(B.ffn_up, h_, xq_, st_))) lin(B.ffn_up, xn_, h_, n, xq_);
     if (n == 1) {
         if (float_matrix(B.ffn_down.type)) {
             nemochonk::sqrelu_clamp(h_, h_, n_ff_, 16.0f, st_);
             lin(B.ffn_down, h_, fo_, 1);
         } else {
             nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_, 16.0f, st_);
-            lin(B.ffn_down, h_, fo_, 1, xq_hid_);
+            if (!try_decode_q6k_one(B.ffn_down, fo_, xq_hid_, st_)) lin(B.ffn_down, h_, fo_, 1, xq_hid_);
         }
     } else {
         nemochonk::sqrelu_clamp(h_, h_, n * n_ff_, 16.0f, st_);
@@ -823,7 +938,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     if (n == 1) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
                                     rms_eps_, st_);
-        lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
+        if (!try_decode_q6k_one(B.wo, ao_, xq_hid_, st_)) lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
     } else {
         nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
         lin(B.wo, gdp_out_, ao_, n);
@@ -946,13 +1061,13 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         dec_w_.resize((size_t) n_used_);
         dec_tmp_.resize(2 * (size_t) n_expert_);
         const double r0 = pmode ? nemo_now_ms() : 0.0;
-        lin(L.sh_up, xn_, h_, 1, xq_);
+        if (!try_decode_q6k_one(L.sh_up, h_, xq_, st_)) lin(L.sh_up, xn_, h_, 1, xq_);
         if (float_matrix(L.sh_down.type)) {
             nemochonk::sqrelu_clamp(h_, h_, n_ff_shexp_, 16.0f, st_);
             lin(L.sh_down, h_, fo_, 1);
         } else {
             nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
-            lin(L.sh_down, h_, fo_, 1, xq_hid_);
+            if (!try_decode_q6k_one(L.sh_down, fo_, xq_hid_, st_)) lin(L.sh_down, h_, fo_, 1, xq_hid_);
         }
         const double w0 = pmode ? nemo_now_ms() : 0.0;
         ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "moe ready");
@@ -961,7 +1076,9 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         if (pmode) nemo_prof_add(13, nemo_now_ms() - r0);
         int32_t cid[64];
         float cw[64];
-        int nc = 0;
+        int cold_idx[64];
+        int cold_exp[64];
+        int nc = 0, n_cold = 0;
         dec_cpu_.clear();
         for (int k = 0; k < n_used_; ++k) {
             const int e = dec_ids_[(size_t) k];
@@ -977,8 +1094,18 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 ++stats_.gpu_experts;
             } else {
                 CpuExpert c{};
-                c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
-                c.down = L.exp_down + (size_t) e * L.d_bytes;
+                if (const uint8_t* p = pool_has(il, e)) {
+                    c.gate = c.up = p;
+                    c.down = p + L.gu2();
+                } else {
+                    c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
+                    c.down = L.exp_down + (size_t) e * L.d_bytes;
+                    if (n_cold < 64) {
+                        cold_idx[n_cold] = (int) dec_cpu_.size();
+                        cold_exp[n_cold] = e;
+                        ++n_cold;
+                    }
+                }
                 c.weight = w;
                 c.row = 0;
                 dec_cpu_.push_back(c);
@@ -1024,6 +1151,32 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const double c0 = pmode ? nemo_now_ms() : 0.0;
         const bool cpu_any = !dec_cpu_.empty();
         if (cpu_any) {
+            static const bool dec_read_file = [] {
+                const char* v = std::getenv("STRATA_NEMO_DECODE_READFILE");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (dec_read_file && n_cold > 0 && gqa_h_stage_ != nullptr &&
+                gqa_slot_stride_ >= L.gu2() + L.d_bytes) {
+                const size_t lim = std::min<size_t>((size_t) n_cold, gqa_h_stage_slots_);
+                auto read_one = [&](size_t j) {
+                    const int e = cold_exp[j];
+                    uint8_t* hdst = (uint8_t*) gqa_h_stage_ + j * gqa_slot_stride_;
+                    const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
+                    const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                    if (read_file(hdst, src_up, L.gu_bytes) &&
+                        read_file(hdst + L.gu2(), src_dn, L.d_bytes)) {
+                        CpuExpert& c = dec_cpu_[(size_t) cold_idx[j]];
+                        c.gate = c.up = hdst;
+                        c.down = hdst + L.gu2();
+                    }
+                };
+                if (lim > 1) {
+                    if (!copy_pool_) copy_pool_ = std::make_unique<CopyPool>(std::min<int>((int) lim - 1, 7));
+                    copy_pool_->run(lim, read_one);
+                } else {
+                    read_one(0);
+                }
+            }
             strata::poly::cpu_experts(*workers_, dec_cpu_.data(), (int) dec_cpu_.size(), 1, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_dec_lat_, 16.0f, false,
                                       h_dec_cpu_, nullptr, nullptr, nullptr, 0.f, 0.f, true);
@@ -1180,7 +1333,11 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             std::vector<int> cache_slot((size_t) n_expert_, -1);
             for (size_t sl = 0; sl < stage_slot_exp_.size(); ++sl)
                 if (stage_slot_exp_[sl] >= 0) cache_slot[(size_t) stage_slot_exp_[sl]] = (int) sl;
-            sc.reserve(128);
+            static const bool stream_cold = [] {
+                const char* v = std::getenv("STRATA_NEMO_STREAM_COLD");
+                return v == nullptr || v[0] != '0';
+            }();
+            sc.reserve(256);
             for (int e = 0; e < n_expert_; ++e) {
                 const int u = s_cpu_counts_[(size_t) e];
                 if (u <= 0) continue;
@@ -1189,6 +1346,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     sc.push_back({u, u, e, sl});
                 } else if (u > stream_min_uses_) {
                     sc.push_back({u - stream_min_uses_, u, e, -1});
+                } else if (stream_cold && !pool_has(il, e)) {
+                    sc.push_back({u - stream_min_uses_ - 1, u, e, -1});
                 }
             }
             std::sort(sc.begin(), sc.end(), [](const StreamCand& a, const StreamCand& b) {
@@ -1224,6 +1383,111 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 copy_list.emplace_back(sl, c.e);
             }
         }
+        static const bool route_stats = [] {
+            const char* v = std::getenv("STRATA_NEMO_ROUTES");
+            return v != nullptr && v[0] != '0';
+        }();
+        static const bool copy_opt = [] {
+            const char* v = std::getenv("STRATA_NEMO_COPY_OPT");
+            return v == nullptr || v[0] != '0';
+        }();
+        static const int copy_threads = [] {
+            const char* v = std::getenv("STRATA_NEMO_COPY_THREADS");
+            const int t = v ? std::atoi(v) : 8;
+            return std::max(1, std::min(16, t));
+        }();
+        if (copy_opt && copy_threads > 1 && !copy_pool_) copy_pool_ = std::make_unique<CopyPool>(copy_threads - 1);
+        std::thread copy_thr;
+        cudaError_t copy_err = cudaSuccess;
+        std::atomic<double> copy_elapsed{0.0};
+        const double copy_t0 = route_stats ? nemo_now_ms() : 0.0;
+        // Start streaming cold misses into gqa_stage_ IMMEDIATELY once copy_list is known, overlapping disk/PCIe
+        // I/O with route grouping, chunk building, descriptor upload, resident GPU launches, and cpu_experts.
+        if (!copy_list.empty()) {
+            if (copy_opt) {
+                std::sort(copy_list.begin(), copy_list.end(),
+                          [](const auto& a, const auto& b) { return a.second < b.second; });
+            }
+            copy_thr = std::thread([&]() {
+                int dev = 0;
+                (void) cudaGetDevice(&dev);
+                (void) cudaSetDevice(dev);
+                const cudaStream_t cst = cs(gqa_copy_st_);
+                if (copy_opt && gqa_h_stage_ != nullptr && gqa_h_stage_slots_ >= 2) {
+                    const size_t half = gqa_h_stage_slots_ / 2;
+                    const size_t copy_bytes = L.gu2() + L.d_bytes;
+                    static const bool use_read_file = [] {
+                        const char* v = std::getenv("STRATA_NEMO_READFILE");
+                        return v == nullptr || v[0] != '0';
+                    }();
+                    int buf = 0;
+                    bool dma_inflight[2] = {false, false};
+                    for (size_t base = 0; base < copy_list.size(); base += half) {
+                        const size_t cnt = std::min(half, copy_list.size() - base);
+                        uint8_t* hbuf = (uint8_t*) gqa_h_stage_ + (size_t) buf * half * gqa_slot_stride_;
+                        if (dma_inflight[buf]) {
+                            const cudaError_t err = cudaStreamSynchronize(cst);
+                            if (err != cudaSuccess) {
+                                copy_err = err;
+                                return;
+                            }
+                            dma_inflight[0] = dma_inflight[1] = false;
+                        }
+                        auto fill_one = [&](size_t i) {
+                            const int e = copy_list[base + i].second;
+                            uint8_t* hdst = hbuf + i * gqa_slot_stride_;
+                            if (const uint8_t* p = pool_has(il, e)) {
+                                std::memcpy(hdst, p, copy_bytes);
+                                return;
+                            }
+                            const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
+                            const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                            if (use_read_file &&
+                                read_file(hdst, src_up, L.gu_bytes) &&
+                                read_file(hdst + L.gu2(), src_dn, L.d_bytes))
+                                return;
+                            std::memcpy(hdst, src_up, L.gu_bytes);
+                            std::memcpy(hdst + L.gu2(), src_dn, L.d_bytes);
+                        };
+                        if (copy_pool_ && cnt > 1) {
+                            copy_pool_->run(cnt, fill_one);
+                        } else {
+                            for (size_t i = 0; i < cnt; ++i) fill_one(i);
+                        }
+                        for (size_t i = 0; i < cnt; ++i) {
+                            const int slot = copy_list[base + i].first;
+                            uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) slot * gqa_slot_stride_;
+                            const uint8_t* hsrc = hbuf + i * gqa_slot_stride_;
+                            const cudaError_t err =
+                                cudaMemcpyAsync(dst, hsrc, copy_bytes, cudaMemcpyHostToDevice, cst);
+                            if (err != cudaSuccess) {
+                                copy_err = err;
+                                return;
+                            }
+                        }
+                        dma_inflight[buf] = true;
+                        buf ^= 1;
+                    }
+                    copy_err = cudaStreamSynchronize(cst);
+                } else {
+                    for (const auto& cp : copy_list) {
+                        const int e = cp.second;
+                        const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
+                        const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
+                        uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
+                        cudaError_t err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
+                        if (err == cudaSuccess)
+                            err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
+                        if (err != cudaSuccess) {
+                            copy_err = err;
+                            return;
+                        }
+                    }
+                    copy_err = cudaStreamSynchronize(cst);
+                }
+                if (route_stats) copy_elapsed.store(nemo_now_ms() - copy_t0, std::memory_order_relaxed);
+            });
+        }
         int n_selected_stream = 0;
         for (int e = 0; e < n_expert_; ++e)
             if (s_slot_[(size_t) e] >= 0) ++n_selected_stream;
@@ -1253,8 +1517,13 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 } else {
                     ++stats_.cpu_experts;
                     CpuExpert c{};
-                    c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
-                    c.down = L.exp_down + (size_t) e * L.d_bytes;
+                    if (const uint8_t* p = pool_has(il, e)) {
+                        c.gate = c.up = p;
+                        c.down = p + L.gu2();
+                    } else {
+                        c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
+                        c.down = L.exp_down + (size_t) e * L.d_bytes;
+                    }
                     c.weight = w;
                     c.row = t;
                     prompt_ce_.push_back(c);
@@ -1406,125 +1675,17 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
             for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
         }
-        static const bool route_stats = [] {
-            const char* v = std::getenv("STRATA_NEMO_ROUTES");
-            return v != nullptr && v[0] != '0';
-        }();
-        std::thread copy_thr;
-        cudaError_t copy_err = cudaSuccess;
-        std::atomic<double> copy_elapsed{0.0};
-        const double copy_t0 = route_stats ? nemo_now_ms() : 0.0;
-        static const bool copy_opt = [] {
-            const char* v = std::getenv("STRATA_NEMO_COPY_OPT");
-            return v == nullptr || v[0] != '0';
-        }();
-        static const int copy_threads = [] {
-            const char* v = std::getenv("STRATA_NEMO_COPY_THREADS");
-            const int t = v ? std::atoi(v) : 4;
-            return std::max(1, std::min(16, t));
-        }();
-        if (!copy_list.empty()) {
-            if (copy_opt) {
-                std::sort(copy_list.begin(), copy_list.end(),
-                          [](const auto& a, const auto& b) { return a.second < b.second; });
-            }
-            copy_thr = std::thread([&]() {
-                int dev = 0;
-                (void) cudaGetDevice(&dev);
-                (void) cudaSetDevice(dev);
-                const cudaStream_t cst = cs(gqa_copy_st_);
-                if (copy_opt && gqa_h_stage_ != nullptr && gqa_h_stage_slots_ >= 2) {
-                    const size_t half = gqa_h_stage_slots_ / 2;
-                    const size_t copy_bytes = L.gu2() + L.d_bytes;
-                    int buf = 0;
-                    bool dma_inflight[2] = {false, false};
-                    for (size_t base = 0; base < copy_list.size(); base += half) {
-                        const size_t cnt = std::min(half, copy_list.size() - base);
-                        uint8_t* hbuf = (uint8_t*) gqa_h_stage_ + (size_t) buf * half * gqa_slot_stride_;
-                        // Wait only if the same half still has a previous DMA in flight (2-deep ring).
-                        if (dma_inflight[buf]) {
-                            const cudaError_t err = cudaStreamSynchronize(cst);
-                            if (err != cudaSuccess) {
-                                copy_err = err;
-                                return;
-                            }
-                            dma_inflight[0] = dma_inflight[1] = false;
-                        }
-                        const size_t nt = std::min((size_t) copy_threads, cnt);
-                        static const bool use_read_file = [] {
-                            const char* v = std::getenv("STRATA_NEMO_READFILE");
-                            return v == nullptr || v[0] != '0';
-                        }();
-                        auto fill_range = [&](size_t t0) {
-                            for (size_t i = t0; i < cnt; i += nt) {
-                                const int e = copy_list[base + i].second;
-                                uint8_t* hdst = hbuf + i * gqa_slot_stride_;
-                                if (const uint8_t* p = pool_has(il, e)) {
-                                    std::memcpy(hdst, p, copy_bytes);
-                                    continue;
-                                }
-                                const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
-                                const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
-                                if (use_read_file &&
-                                    read_file(hdst, src_up, L.gu_bytes) &&
-                                    read_file(hdst + L.gu2(), src_dn, L.d_bytes))
-                                    continue;
-                                std::memcpy(hdst, src_up, L.gu_bytes);
-                                std::memcpy(hdst + L.gu2(), src_dn, L.d_bytes);
-                            }
-                        };
-                        if (nt <= 1) {
-                            fill_range(0);
-                        } else {
-                            std::vector<std::thread> readers;
-                            readers.reserve(nt - 1);
-                            for (size_t t = 1; t < nt; ++t) readers.emplace_back(fill_range, t);
-                            fill_range(0);
-                            for (auto& th : readers) th.join();
-                        }
-                        for (size_t i = 0; i < cnt; ++i) {
-                            const int slot = copy_list[base + i].first;
-                            uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) slot * gqa_slot_stride_;
-                            const uint8_t* hsrc = hbuf + i * gqa_slot_stride_;
-                            const cudaError_t err =
-                                cudaMemcpyAsync(dst, hsrc, copy_bytes, cudaMemcpyHostToDevice, cst);
-                            if (err != cudaSuccess) {
-                                copy_err = err;
-                                return;
-                            }
-                        }
-                        dma_inflight[buf] = true;
-                        buf ^= 1;
-                    }
-                    copy_err = cudaStreamSynchronize(cst);
-                } else {
-                    for (const auto& cp : copy_list) {
-                        const int e = cp.second;
-                        const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
-                        const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
-                        uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
-                        cudaError_t err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
-                        if (err == cudaSuccess)
-                            err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
-                        if (err != cudaSuccess) {
-                            copy_err = err;
-                            return;
-                        }
-                    }
-                    copy_err = cudaStreamSynchronize(cst);
-                }
-                if (route_stats) copy_elapsed.store(nemo_now_ms() - copy_t0, std::memory_order_relaxed);
-            });
-        }
         const bool cpu_any = !prompt_ce_.empty();
         if (route_stats) {
             int cpu_uniq = 0;
             std::vector<int> seen((size_t) n_expert_, 0);
             for (const auto& c : prompt_ce_) {
-                const int e = (int) ((c.gate - L.exp_gate) / L.gu_stride);
-                if (!seen[(size_t) e]) {
-                    seen[(size_t) e] = 1;
-                    ++cpu_uniq;
+                if (c.gate >= L.exp_gate && c.gate < L.exp_gate + (size_t) n_expert_ * L.gu_stride) {
+                    const int e = (int) ((c.gate - L.exp_gate) / L.gu_stride);
+                    if (!seen[(size_t) e]) {
+                        seen[(size_t) e] = 1;
+                        ++cpu_uniq;
+                    }
                 }
             }
             std::fprintf(stderr,
@@ -1579,8 +1740,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) {
                     return a.first != b.first ? a.first > b.first : a.second < b.second;
                 });
-                std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) {
-                    return a.first != b.first ? a.first < b.first : a.second < b.second;
+                std::sort(cold.begin(), cold.end(), [&](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first < b.first;
+                    // Prefer lowest arena address so promoted hot experts survive tail-shrinks of arena_.
+                    return (uintptr_t) L.slot[(size_t) a.second] < (uintptr_t) L.slot[(size_t) b.second];
                 });
                 const size_t lim = std::min(hot.size(), cold.size());
                 int promoted = 0;
