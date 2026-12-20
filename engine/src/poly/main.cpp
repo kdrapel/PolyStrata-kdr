@@ -1811,6 +1811,10 @@ struct Session {
                             ++n_d;
                         }
                     } else if (use_mtp_cum) {
+                        static const float mtp_min_conf = [] {
+                            const char* v = std::getenv("STRATA_MTP_MIN_CONF");
+                            return (v && *v) ? (float) std::atof(v) : 0.f;
+                        }();
                         // Separate MTP cumulative confidence bins (Basalt c30aefe1) + measured cost-aware rate gate:
                         // extends up to window 8 on high-confidence chains while trimming tail drafts that fail either
                         // the adaptive cumulative threshold or marginal verify cost-rate.
@@ -1820,15 +1824,21 @@ struct Session {
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
                             ++drafts_called;
+                            if (mtp_min_conf > 0.f && p < mtp_min_conf) break;
                             if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
+                        static const float mtp_min_conf = [] {
+                            const char* v = std::getenv("STRATA_MTP_MIN_CONF");
+                            return (v && *v) ? (float) std::atof(v) : 0.f;
+                        }();
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
                             ++drafts_called;
+                            if (mtp_min_conf > 0.f && p < mtp_min_conf) break;
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
                     }
@@ -3914,10 +3924,15 @@ int serve(Session& ss) {
                                 ++n_d;
                             }
                         } else {
+                            static const float mtp_min_conf = [] {
+                                const char* v = std::getenv("STRATA_MTP_MIN_CONF");
+                                return (v && *v) ? (float) std::atof(v) : 0.f;
+                            }();
                             for (int32_t from = sl.next; n_d < max_d && solo_df2.guesses.wants(n_d); from = d[n_d++]) {
                                 float p = 0.f;
                                 const Clock::time_point asked_at = Clock::now();
                                 d[n_d] = engine.draft(from, n_d, &p);
+                                if (mtp_min_conf > 0.f && p < mtp_min_conf) break;
                                 if (!solo_df2.guesses.takes(n_d, p, ms_since(asked_at))) break;
                             }
                         }

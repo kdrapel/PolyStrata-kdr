@@ -1886,12 +1886,17 @@ struct Iq3SlotsDev {
 // Up-projection (n_in == 768 = 3 superblocks): 8 lanes/row (4 rows/wave32, 16 rows/block) -> 100% wave utilization.
 template <int TYPE>
 __global__ void __launch_bounds__(128) decode_iq3_up_slots_kernel(Iq3SlotsDev s, int n_out) {
-    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : 512];
-    __shared__ uint8_t s_ksigns[TYPE == 18 ? 128 : 1];
+    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : (TYPE == 21 ? 512 : 1)];
+    __shared__ uint64_t s_grid2[TYPE == 16 ? 256 : 1];
+    __shared__ uint8_t s_ksigns[(TYPE == 16 || TYPE == 18) ? 128 : 1];
     __shared__ NemoQ81 sx[24];
     const int tid = threadIdx.x;
     const int slot = blockIdx.y;
-    if constexpr (TYPE == 18) {
+    if constexpr (TYPE == 16) {
+        s_grid2[tid] = iq2xxs_grid[tid];
+        s_grid2[tid + 128] = iq2xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else if constexpr (TYPE == 18) {
         s_grid[tid] = iq3xxs_grid[tid];
         s_grid[tid + 128] = iq3xxs_grid[tid + 128];
         s_ksigns[tid] = ksigns_iq2xs[tid];
@@ -1904,7 +1909,7 @@ __global__ void __launch_bounds__(128) decode_iq3_up_slots_kernel(Iq3SlotsDev s,
     const int row = blockIdx.x * 16 + (tid >> 3);
     if (row >= n_out) return;
     const int j = tid & 7;
-    constexpr int BB = (TYPE == 18) ? 98 : 110;
+    constexpr int BB = (TYPE == 16) ? 66 : ((TYPE == 18) ? 98 : 110);
     const uint8_t* wr = s.w[slot] + (size_t) row * 3u * BB;
     float acc = 0.0f;
 #pragma unroll
@@ -1912,7 +1917,23 @@ __global__ void __launch_bounds__(128) decode_iq3_up_slots_kernel(Iq3SlotsDev s,
         const uint8_t* b = wr + (size_t) sb * BB;
         const int* q = reinterpret_cast<const int*>(sx[sb * 8 + j].qs);
         const float d8 = __low2float(sx[sb * 8 + j].ds);
-        if constexpr (TYPE == 18) {
+        if constexpr (TYPE == 16) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.125f;
+            const uint32_t aux0 = nemo_ld32u(b + 2 + 8 * j);
+            const uint32_t aux1 = nemo_ld32u(b + 6 + 8 * j);
+            const float sc = d * (float) (1u + 2u * (aux1 >> 28));
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = s_grid2[(aux0 >> (8 * l)) & 0xFFu];
+                const uint32_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
+                const int w0 = nemo_neg_by_signbits4((uint32_t) g, sg & 0xFu);
+                const int w1 = nemo_neg_by_signbits4((uint32_t) (g >> 32), (sg >> 4) & 0xFu);
+                sumi = nemo_dot4_s8(w0, q[2 * l], sumi);
+                sumi = nemo_dot4_s8(w1, q[2 * l + 1], sumi);
+            }
+            acc = fmaf(sc * d8, (float) sumi, acc);
+        } else if constexpr (TYPE == 18) {
             const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.25f;
             const uint32_t aux32 = nemo_ld32u(b + 66 + 4 * j);
             const float sc = d * (float) (2u * (aux32 >> 28) + 1u);
@@ -1955,12 +1976,17 @@ __global__ void __launch_bounds__(128) decode_iq3_up_slots_kernel(Iq3SlotsDev s,
 // Down-projection (n_in == 4096 = 16 superblocks): 32 lanes/row (4 rows/block) + LDS grid + LDS x.
 template <int TYPE>
 __global__ void __launch_bounds__(128) decode_iq3_down_slots_kernel(Iq3SlotsDev s, int n_out) {
-    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : 512];
-    __shared__ uint8_t s_ksigns[TYPE == 18 ? 128 : 1];
+    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : (TYPE == 21 ? 512 : 1)];
+    __shared__ uint64_t s_grid2[TYPE == 16 ? 256 : 1];
+    __shared__ uint8_t s_ksigns[(TYPE == 16 || TYPE == 18) ? 128 : 1];
     __shared__ NemoQ81 sx[128];
     const int tid = threadIdx.x;
     const int slot = blockIdx.y;
-    if constexpr (TYPE == 18) {
+    if constexpr (TYPE == 16) {
+        s_grid2[tid] = iq2xxs_grid[tid];
+        s_grid2[tid + 128] = iq2xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else if constexpr (TYPE == 18) {
         s_grid[tid] = iq3xxs_grid[tid];
         s_grid[tid + 128] = iq3xxs_grid[tid + 128];
         s_ksigns[tid] = ksigns_iq2xs[tid];
@@ -1975,7 +2001,7 @@ __global__ void __launch_bounds__(128) decode_iq3_down_slots_kernel(Iq3SlotsDev 
     const int lane = tid & 31;
     const int j = lane >> 2;
     const int l = lane & 3;
-    constexpr int BB = (TYPE == 18) ? 98 : 110;
+    constexpr int BB = (TYPE == 16) ? 66 : ((TYPE == 18) ? 98 : 110);
     const uint8_t* wr = s.w[slot] + (size_t) row * 16u * BB;
     float acc = 0.0f;
 #pragma unroll 4
@@ -1983,7 +2009,19 @@ __global__ void __launch_bounds__(128) decode_iq3_down_slots_kernel(Iq3SlotsDev 
         const uint8_t* b = wr + (size_t) sb * BB;
         const int* q = reinterpret_cast<const int*>(sx[sb * 8 + j].qs) + 2 * l;
         const float d8 = __low2float(sx[sb * 8 + j].ds);
-        if constexpr (TYPE == 18) {
+        if constexpr (TYPE == 16) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.125f;
+            const uint32_t aux0 = nemo_ld32u(b + 2 + 8 * j);
+            const uint32_t aux1 = nemo_ld32u(b + 6 + 8 * j);
+            const float sc = d * (float) (1u + 2u * (aux1 >> 28));
+            const uint64_t g = s_grid2[(aux0 >> (8 * l)) & 0xFFu];
+            const uint32_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
+            const int w0 = nemo_neg_by_signbits4((uint32_t) g, sg & 0xFu);
+            const int w1 = nemo_neg_by_signbits4((uint32_t) (g >> 32), (sg >> 4) & 0xFu);
+            int sumi = nemo_dot4_s8(w0, q[0], 0);
+            sumi = nemo_dot4_s8(w1, q[1], sumi);
+            acc = fmaf(sc * d8, (float) sumi, acc);
+        } else if constexpr (TYPE == 18) {
             const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.25f;
             const uint32_t aux32 = nemo_ld32u(b + 66 + 4 * j);
             const float sc = d * (float) (2u * (aux32 >> 28) + 1u);
@@ -2061,7 +2099,8 @@ __global__ void __launch_bounds__(128) decode_iq2s_down_slots_kernel(Iq3SlotsDev
 
 bool decode_iq3_slots(int ggml_type, const Iq3Slots& s, int n_in, int n_out, void* stream) {
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
-    if ((ggml_type != 18 && ggml_type != 21 && ggml_type != 22) || s.count < 1 || s.count > 16 || n_out <= 0)
+    if ((ggml_type != 16 && ggml_type != 18 && ggml_type != 21 && ggml_type != 22) || s.count < 1 || s.count > 16 ||
+        n_out <= 0)
         return false;
     if (n_in != 768 && n_in != 4096) return false;
     if (ggml_type == 22 && n_in != 4096) return false;
@@ -2075,13 +2114,17 @@ bool decode_iq3_slots(int ggml_type, const Iq3Slots& s, int n_in, int n_out, voi
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (n_in == 768) {
         dim3 grid((unsigned) ((n_out + 15) / 16), (unsigned) s.count);
-        if (ggml_type == 18)
+        if (ggml_type == 16)
+            decode_iq3_up_slots_kernel<16><<<grid, 128, 0, st>>>(d, n_out);
+        else if (ggml_type == 18)
             decode_iq3_up_slots_kernel<18><<<grid, 128, 0, st>>>(d, n_out);
         else
             decode_iq3_up_slots_kernel<21><<<grid, 128, 0, st>>>(d, n_out);
     } else {
         dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) s.count);
-        if (ggml_type == 18)
+        if (ggml_type == 16)
+            decode_iq3_down_slots_kernel<16><<<grid, 128, 0, st>>>(d, n_out);
+        else if (ggml_type == 18)
             decode_iq3_down_slots_kernel<18><<<grid, 128, 0, st>>>(d, n_out);
         else if (ggml_type == 21)
             decode_iq3_down_slots_kernel<21><<<grid, 128, 0, st>>>(d, n_out);
@@ -2092,6 +2135,276 @@ bool decode_iq3_slots(int ggml_type, const Iq3Slots& s, int n_in, int n_out, voi
     return true;
 #else
     (void) ggml_type, (void) s, (void) n_in, (void) n_out, (void) stream;
+    return false;
+#endif
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+// Grouped up-projection (n_in == 768 = 3 superblocks, 1..4 routes/expert): 8 lanes/row, 16 rows/block.
+template <int TYPE>
+__global__ void __launch_bounds__(128) decode_iq3_up_grouped_kernel(
+    const uint8_t* __restrict__ wbase, const int64_t* __restrict__ at, const NemoQ81* __restrict__ x_tok,
+    const int32_t* __restrict__ rtok, const int32_t* __restrict__ bounds, int n_out, float* __restrict__ y_out) {
+    const int m = blockIdx.y;
+    const int r0 = bounds[m];
+    const int cnt = bounds[m + 1] - r0;
+    if (cnt <= 0 || cnt > 4) return;
+    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : (TYPE == 21 ? 512 : 1)];
+    __shared__ uint64_t s_grid2[TYPE == 16 ? 256 : 1];
+    __shared__ uint8_t s_ksigns[(TYPE == 16 || TYPE == 18) ? 128 : 1];
+    __shared__ NemoQ81 sx[4][24];
+    const int tid = threadIdx.x;
+    if constexpr (TYPE == 16) {
+        s_grid2[tid] = iq2xxs_grid[tid];
+        s_grid2[tid + 128] = iq2xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else if constexpr (TYPE == 18) {
+        s_grid[tid] = iq3xxs_grid[tid];
+        s_grid[tid + 128] = iq3xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else {
+        for (int i = tid; i < 512; i += 128) s_grid[i] = iq3s_grid[i];
+    }
+    if (tid < 24) {
+        for (int k = 0; k < cnt; ++k) sx[k][tid] = x_tok[(size_t) rtok[r0 + k] * 24u + (size_t) tid];
+    }
+    __syncthreads();
+
+    const int row = blockIdx.x * 16 + (tid >> 3);
+    if (row >= n_out) return;
+    const int j = tid & 7;
+    constexpr int BB = (TYPE == 16) ? 66 : ((TYPE == 18) ? 98 : 110);
+    const uint8_t* wr = wbase + at[m] + (size_t) row * 3u * BB;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int sb = 0; sb < 3; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB;
+        int sumi[4] = {0, 0, 0, 0};
+        float sc;
+        if constexpr (TYPE == 16) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.125f;
+            const uint32_t aux0 = nemo_ld32u(b + 2 + 8 * j);
+            const uint32_t aux1 = nemo_ld32u(b + 6 + 8 * j);
+            sc = d * (float) (1u + 2u * (aux1 >> 28));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = s_grid2[(aux0 >> (8 * l)) & 0xFFu];
+                const uint32_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
+                const int w0 = nemo_neg_by_signbits4((uint32_t) g, sg & 0xFu);
+                const int w1 = nemo_neg_by_signbits4((uint32_t) (g >> 32), (sg >> 4) & 0xFu);
+                for (int k = 0; k < cnt; ++k) {
+                    const int* q = reinterpret_cast<const int*>(sx[k][sb * 8 + j].qs);
+                    sumi[k] = nemo_dot4_s8(w0, q[2 * l], sumi[k]);
+                    sumi[k] = nemo_dot4_s8(w1, q[2 * l + 1], sumi[k]);
+                }
+            }
+        } else if constexpr (TYPE == 18) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.25f;
+            const uint32_t aux32 = nemo_ld32u(b + 66 + 4 * j);
+            sc = d * (float) (2u * (aux32 >> 28) + 1u);
+            const uint8_t* qs = b + 2 + 8 * j;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+                const int w0 = nemo_neg_by_signbits4(s_grid[qs[2 * l]], sg & 0xFu);
+                const int w1 = nemo_neg_by_signbits4(s_grid[qs[2 * l + 1]], (sg >> 4) & 0xFu);
+                for (int k = 0; k < cnt; ++k) {
+                    const int* q = reinterpret_cast<const int*>(sx[k][sb * 8 + j].qs);
+                    sumi[k] = nemo_dot4_s8(w0, q[2 * l], sumi[k]);
+                    sumi[k] = nemo_dot4_s8(w1, q[2 * l + 1], sumi[k]);
+                }
+            }
+        } else {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b));
+            const int sc_i = (b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xFu;
+            sc = d * (float) (1 + 2 * sc_i);
+            const int qh = b[66 + j];
+            const uint8_t* qs = b + 2 + 8 * j;
+            const uint8_t* sgp = b + 74 + 4 * j;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sg = sgp[l];
+                const uint32_t g0 = s_grid[qs[2 * l] | ((qh << (8 - 2 * l)) & 0x100)];
+                const uint32_t g1 = s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 0x100)];
+                const int w0 = nemo_neg_by_signbits4(g0, sg & 0xFu);
+                const int w1 = nemo_neg_by_signbits4(g1, (sg >> 4) & 0xFu);
+                for (int k = 0; k < cnt; ++k) {
+                    const int* q = reinterpret_cast<const int*>(sx[k][sb * 8 + j].qs);
+                    sumi[k] = nemo_dot4_s8(w0, q[2 * l], sumi[k]);
+                    sumi[k] = nemo_dot4_s8(w1, q[2 * l + 1], sumi[k]);
+                }
+            }
+        }
+        for (int k = 0; k < cnt; ++k) {
+            const float d8 = __low2float(sx[k][sb * 8 + j].ds);
+            acc[k] = fmaf(sc * d8, (float) sumi[k], acc[k]);
+        }
+    }
+    for (int k = 0; k < cnt; ++k) {
+        const float v = nemo_wsum8_dpp(acc[k]);
+        if (j == 0) y_out[(size_t) (r0 + k) * (size_t) n_out + (size_t) row] = v;
+    }
+}
+
+// Grouped down-projection (n_in == 4096 = 16 superblocks, 1..4 routes/expert): 32 lanes/row, 4 rows/block.
+template <int TYPE>
+__global__ void __launch_bounds__(128) decode_iq3_down_grouped_kernel(
+    const uint8_t* __restrict__ wbase, const int64_t* __restrict__ at, const NemoQ81* __restrict__ x_hid,
+    const int32_t* __restrict__ bounds, int n_out, float* __restrict__ y_out) {
+    const int m = blockIdx.y;
+    const int r0 = bounds[m];
+    const int cnt = bounds[m + 1] - r0;
+    if (cnt <= 0 || cnt > 4) return;
+    __shared__ uint32_t s_grid[TYPE == 18 ? 256 : (TYPE == 21 ? 512 : 1)];
+    __shared__ uint64_t s_grid2[TYPE == 22 ? 1024 : (TYPE == 16 ? 256 : 1)];
+    __shared__ uint8_t s_ksigns[(TYPE == 16 || TYPE == 18) ? 128 : 1];
+    __shared__ NemoQ81 sx[4][128];
+    const int tid = threadIdx.x;
+    if constexpr (TYPE == 16) {
+        s_grid2[tid] = iq2xxs_grid[tid];
+        s_grid2[tid + 128] = iq2xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else if constexpr (TYPE == 18) {
+        s_grid[tid] = iq3xxs_grid[tid];
+        s_grid[tid + 128] = iq3xxs_grid[tid + 128];
+        s_ksigns[tid] = ksigns_iq2xs[tid];
+    } else if constexpr (TYPE == 21) {
+        for (int i = tid; i < 512; i += 128) s_grid[i] = iq3s_grid[i];
+    } else {
+#pragma unroll
+        for (int i = tid; i < 1024; i += 128) s_grid2[i] = iq2s_grid[i];
+    }
+    for (int k = 0; k < cnt; ++k) sx[k][tid] = x_hid[(size_t) (r0 + k) * 128u + (size_t) tid];
+    __syncthreads();
+
+    const int row = blockIdx.x * 4 + (tid >> 5);
+    if (row >= n_out) return;
+    const int lane = tid & 31;
+    const int j = lane >> 2;
+    const int l = lane & 3;
+    constexpr int BB = (TYPE == 16) ? 66 : ((TYPE == 18) ? 98 : (TYPE == 21 ? 110 : 82));
+    const uint8_t* wr = wbase + at[m] + (size_t) row * 16u * BB;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 4
+    for (int sb = 0; sb < 16; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB;
+        int w0, w1;
+        float sc;
+        if constexpr (TYPE == 16) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.125f;
+            const uint32_t aux0 = nemo_ld32u(b + 2 + 8 * j);
+            const uint32_t aux1 = nemo_ld32u(b + 6 + 8 * j);
+            sc = d * (float) (1u + 2u * (aux1 >> 28));
+            const uint64_t g = s_grid2[(aux0 >> (8 * l)) & 0xFFu];
+            const uint32_t sg = s_ksigns[(aux1 >> (7 * l)) & 127u];
+            w0 = nemo_neg_by_signbits4((uint32_t) g, sg & 0xFu);
+            w1 = nemo_neg_by_signbits4((uint32_t) (g >> 32), (sg >> 4) & 0xFu);
+        } else if constexpr (TYPE == 18) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.25f;
+            const uint32_t aux32 = nemo_ld32u(b + 66 + 4 * j);
+            sc = d * (float) (2u * (aux32 >> 28) + 1u);
+            const uint32_t sg = s_ksigns[(aux32 >> (7 * l)) & 127u];
+            const uint8_t* qs = b + 2 + 8 * j + 2 * l;
+            w0 = nemo_neg_by_signbits4(s_grid[qs[0]], sg & 0xFu);
+            w1 = nemo_neg_by_signbits4(s_grid[qs[1]], (sg >> 4) & 0xFu);
+        } else if constexpr (TYPE == 21) {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b));
+            const int sc_i = (b[106 + (j >> 1)] >> (4 * (j & 1))) & 0xFu;
+            sc = d * (float) (1 + 2 * sc_i);
+            const int qh = b[66 + j];
+            const uint8_t* qs = b + 2 + 8 * j + 2 * l;
+            const uint32_t sg = b[74 + 4 * j + l];
+            const uint32_t g0 = s_grid[qs[0] | ((qh << (8 - 2 * l)) & 0x100)];
+            const uint32_t g1 = s_grid[qs[1] | ((qh << (7 - 2 * l)) & 0x100)];
+            w0 = nemo_neg_by_signbits4(g0, sg & 0xFu);
+            w1 = nemo_neg_by_signbits4(g1, (sg >> 4) & 0xFu);
+        } else {
+            const float d = __half2float(*reinterpret_cast<const __half*>(b)) * 0.125f;
+            const uint8_t sc_byte = b[74 + j];
+            const int sc_i = (l >= 2) ? (sc_byte >> 4) : (sc_byte & 0xFu);
+            sc = d * (float) (1 + 2 * sc_i);
+            const int idx = (int) b[2 + 4 * j + l] | (((int) b[66 + j] << (8 - 2 * l)) & 0x300);
+            const uint64_t g = s_grid2[idx];
+            const uint32_t sg = b[34 + 4 * j + l];
+            w0 = nemo_neg_by_signbits4((uint32_t) g, sg & 0xFu);
+            w1 = nemo_neg_by_signbits4((uint32_t) (g >> 32), (sg >> 4) & 0xFu);
+        }
+        for (int k = 0; k < cnt; ++k) {
+            const int* q = reinterpret_cast<const int*>(sx[k][sb * 8 + j].qs) + 2 * l;
+            const float d8 = __low2float(sx[k][sb * 8 + j].ds);
+            int sumi = nemo_dot4_s8(w0, q[0], 0);
+            sumi = nemo_dot4_s8(w1, q[1], sumi);
+            acc[k] = fmaf(sc * d8, (float) sumi, acc[k]);
+        }
+    }
+    for (int k = 0; k < cnt; ++k) {
+        const float v = nemo_wsum32_dpp(acc[k]);
+        if (lane == 0) y_out[(size_t) (r0 + k) * (size_t) n_out + (size_t) row] = v;
+    }
+}
+
+}  // namespace
+#endif
+
+bool decode_iq3_up_grouped(int ggml_type, const void* wbase, const int64_t* at, const void* x_tok_q8_1,
+                           const int32_t* rtok, const int32_t* bounds, int n_mats, int n_in, int n_out,
+                           float* y_out, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if ((ggml_type != 16 && ggml_type != 18 && ggml_type != 21) || !wbase || !at || !x_tok_q8_1 || !rtok || !bounds ||
+        !y_out)
+        return false;
+    if (n_mats <= 0 || n_in != 768 || n_out <= 0) return false;
+    const dim3 grid((unsigned) ((n_out + 15) / 16), (unsigned) n_mats);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (ggml_type == 16)
+        decode_iq3_up_grouped_kernel<16><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_tok_q8_1), rtok, bounds, n_out,
+            y_out);
+    else if (ggml_type == 18)
+        decode_iq3_up_grouped_kernel<18><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_tok_q8_1), rtok, bounds, n_out,
+            y_out);
+    else
+        decode_iq3_up_grouped_kernel<21><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_tok_q8_1), rtok, bounds, n_out,
+            y_out);
+    check_launch("decode_iq3_up_grouped");
+    return true;
+#else
+    (void) ggml_type, (void) wbase, (void) at, (void) x_tok_q8_1, (void) rtok, (void) bounds, (void) n_mats,
+        (void) n_in, (void) n_out, (void) y_out, (void) stream;
+    return false;
+#endif
+}
+
+bool decode_iq3_down_grouped(int ggml_type, const void* wbase, const int64_t* at, const void* x_hid_q8_1,
+                             const int32_t* bounds, int n_mats, int n_in, int n_out, float* y_out, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if ((ggml_type != 16 && ggml_type != 18 && ggml_type != 21 && ggml_type != 22) || !wbase || !at || !x_hid_q8_1 ||
+        !bounds || !y_out)
+        return false;
+    if (n_mats <= 0 || n_in != 4096 || n_out <= 0) return false;
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_mats);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (ggml_type == 16)
+        decode_iq3_down_grouped_kernel<16><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_hid_q8_1), bounds, n_out, y_out);
+    else if (ggml_type == 18)
+        decode_iq3_down_grouped_kernel<18><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_hid_q8_1), bounds, n_out, y_out);
+    else if (ggml_type == 21)
+        decode_iq3_down_grouped_kernel<21><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_hid_q8_1), bounds, n_out, y_out);
+    else
+        decode_iq3_down_grouped_kernel<22><<<grid, 128, 0, st>>>(
+            static_cast<const uint8_t*>(wbase), at, static_cast<const NemoQ81*>(x_hid_q8_1), bounds, n_out, y_out);
+    check_launch("decode_iq3_down_grouped");
+    return true;
+#else
+    (void) ggml_type, (void) wbase, (void) at, (void) x_hid_q8_1, (void) bounds, (void) n_mats, (void) n_in,
+        (void) n_out, (void) y_out, (void) stream;
     return false;
 #endif
 }

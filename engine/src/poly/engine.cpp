@@ -6911,11 +6911,18 @@ void Engine::fill_expert_cache() {
         zero_vram(exp_, arena + 256);   // the slots' tails stay zero (kTail)
     }
     // Which experts is by value; where they go is by layer, a layer's side by side in the experts' order.
+    static const int mtp_vram_slots = [] {
+        const char* v = std::getenv("STRATA_MTP_VRAM_SLOTS");
+        return (v && *v) ? std::atoi(v) : -1;
+    }();
+    int draft_taken = 0;
     std::vector<Cand> taken;
     size_t room = arena;
     for (const Cand& c : cands) {
+        if (draft_ && c.il == n_layer_ && mtp_vram_slots >= 0 && draft_taken >= mtp_vram_slots) continue;
         if (c.bytes > room) continue;   // a smaller expert of another layer may still fit
         room -= c.bytes;
+        if (draft_ && c.il == n_layer_) ++draft_taken;
         taken.push_back(c);
     }
     std::sort(taken.begin(), taken.end(),
@@ -8665,10 +8672,23 @@ int Engine::grow_cache(size_t bytes, bool later) {
         int il, e;
         double value;
     };
+    static const int mtp_vram_slots = [] {
+        const char* v = std::getenv("STRATA_MTP_VRAM_SLOTS");
+        return (v && *v) ? std::atoi(v) : -1;
+    }();
+    int draft_cached = 0;
+    if (draft_ && mtp_vram_slots >= 0 && (size_t) n_layer_ < layers_.size()) {
+        const Layer& DL = layers_[(size_t) n_layer_];
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) n_layer_ * n_expert_ + e;
+            if (DL.slot[(size_t) e] || (!coming_.empty() && coming_[i])) ++draft_cached;
+        }
+    }
     std::vector<Cand> cands;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
+        if (draft_ && il == n_layer_ && mtp_vram_slots >= 0 && draft_cached >= mtp_vram_slots) continue;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
@@ -8708,11 +8728,15 @@ int Engine::grow_cache(size_t bytes, bool later) {
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
     std::vector<Cand> taken;
+    int draft_added = 0;
     size_t room = arena_.mapped - kTail - exp_at_;
     for (const Cand& c : cands) {
+        if (draft_ && c.il == n_layer_ && mtp_vram_slots >= 0 && draft_cached + draft_added >= mtp_vram_slots)
+            continue;
         const size_t n = layers_[(size_t) c.il].slot_bytes;
         if (n > room) continue;
         room -= n;
+        if (draft_ && c.il == n_layer_) ++draft_added;
         taken.push_back(c);
     }
     if (use_async_loan && !taken.empty()) {
@@ -10043,6 +10067,13 @@ void Engine::follow(int written) {
 
     // Dispatch helper: launches one (in, out) swap pair on a free Swap slot.
     const auto dispatch_pair = [&](int in_il, int in_e, int out_il, int out_e) {
+        static const int mtp_vram_slots = [] {
+            const char* v = std::getenv("STRATA_MTP_VRAM_SLOTS");
+            return (v && *v) ? std::atoi(v) : -1;
+        }();
+        if (draft_ && in_il == n_layer_ && mtp_vram_slots >= 0) {
+            if (mtp_vram_slots == 0 || out_il != n_layer_) return;
+        }
         Swap* s = nullptr;
         for (int j = 0; j < n_swap_ && !s; ++j)
             if (swap_[(size_t) j].at.load() == Swap::kFree) s = &swap_[(size_t) j];
@@ -10639,7 +10670,18 @@ void Engine::load(const Options& o) {
                              "and the only cache change after load is the serve VRAM resize\n");
     }
     cudaStream_t st = nullptr;
-    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool hi_prio = [] {
+        const char* v = std::getenv("STRATA_HIP_HIGH_PRIO_STREAM");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (hi_prio) {
+        int lo = 0, hi = 0;
+        if (hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess && hi != lo)
+            ck(hipStreamCreateWithPriority(&st, hipStreamNonBlocking, hi), "hipStreamCreateWithPriority");
+    }
+#endif
+    if (!st) ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
     st_ = st;
     for (void*& row : ev_row_) {
         cudaEvent_t ev = nullptr;
@@ -14675,6 +14717,28 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
         host[i].up = p + L.gu_bytes;
         host[i].down = p + L.gu2();
     }
+}
+
+bool Engine::pool_cache_bytes(int il, int e, const void* src, size_t bytes) {
+    if (!pool_ || !src || bytes == 0 || il < 0 || il >= (int) layers_.size() || e < 0 || e >= n_expert_)
+        return false;
+    const size_t ne = (size_t) n_expert_;
+    const size_t x = (size_t) il * ne + (size_t) e;
+    if (!kept_.empty() && kept_[x]) return false;
+    if (pool_of_[x] >= 0) return true;
+    const size_t cls = pool_size_of_[(size_t) il];
+    if (cls >= pool_sizes_.size() || pool_sizes_[cls].bytes < bytes) return false;
+    ++pool_now_;
+    const size_t v = pool_victim(il);
+    if (v == SIZE_MAX) return false;
+    std::memcpy(pool_at(v), src, bytes);
+    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+    pool_who_[v] = (int64_t) x;
+    pool_of_[x] = (int32_t) v;
+    pool_tick_[v] = pool_now_;
+    pool_ref_[v] = 1;
+    pool_state_[v].store(0, std::memory_order_release);
+    return true;
 }
 
 // Expert e of layer il's bytes in its pool_ slot, or nullptr: none, or still being read.

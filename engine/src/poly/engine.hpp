@@ -3043,6 +3043,7 @@ protected:
     };
     std::vector<PoolRead> pool_reads_;   ///< pool_take()'s experts to read into their slots now
     void pool_take(const Layer& L, int il, CpuExpert* host, int n);
+    bool pool_cache_bytes(int il, int e, const void* src, size_t bytes);
     void pool_read(const Layer& L, PoolRead& r);
     void pool_fill();
     int first_moe_layer() const;

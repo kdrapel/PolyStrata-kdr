@@ -970,11 +970,15 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     const int j = byp[i];
                     float* dst = hp + (size_t) j * n_ff + r0;
                     if (ungated_sqrelu) {
+                        const float inv_limit = 1.f / limit;
                         for (int q = 0; q < span; ++q) {
                             const float s = us_tile[q][k] * e.up_scale;
-                            const float t = std::tanh(s / limit);
-                            const float z = t > 0.f ? t * limit : 0.f;
-                            dst[q] = z * z;
+                            if (s <= 0.f) {
+                                dst[q] = 0.f;
+                            } else {
+                                const float z = std::tanh(s * inv_limit) * limit;
+                                dst[q] = z * z;
+                            }
                         }
                     } else if (situ_beta > 0.f) {
                         if (situ_lb > 0.f) {

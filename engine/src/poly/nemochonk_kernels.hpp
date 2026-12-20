@@ -157,4 +157,12 @@ struct Iq3Slots {
 };
 bool decode_iq3_slots(int ggml_type, const Iq3Slots& s, int n_in, int n_out, void* stream);
 
+/// Grouped multi-token (1..4 routes/expert) IQ3_XXS (18) / IQ3_S (21) / IQ2_S (22, down only) x Q8_1 GEMV for
+/// NemoChonk windowed speculative verify on RDNA3/RDNA4 HIP. Decodes each weight block once across all routes.
+bool decode_iq3_up_grouped(int ggml_type, const void* wbase, const int64_t* at, const void* x_tok_q8_1,
+                           const int32_t* rtok, const int32_t* bounds, int n_mats, int n_in, int n_out,
+                           float* y_out, void* stream);
+bool decode_iq3_down_grouped(int ggml_type, const void* wbase, const int64_t* at, const void* x_hid_q8_1,
+                             const int32_t* bounds, int n_mats, int n_in, int n_out, float* y_out, void* stream);
+
 }  // namespace strata::poly::nemochonk

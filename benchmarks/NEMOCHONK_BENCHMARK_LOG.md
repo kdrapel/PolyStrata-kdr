@@ -174,3 +174,95 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
   - R5 baseline (`IQ3=0, MIXED=0`): `31.1 tok/s` prefill, **`11.69 tok/s`** decode (`89.1%` VRAM hit, `649` swaps, `16/58` lookup, `51.90 s` wall).
   - R6 kernels (`IQ3=1, MIXED=1`): `31.7 tok/s` prefill, **`13.50 tok/s`** decode (**+15.5%**, `88.9%` VRAM hit, `570` swaps, `8/24` lookup, `48.38 s` wall).
   - Determinism/parity on `tokens_realistic.txt` (`--window 1`): `IQ3=1, MIXED=0` is **100% token-identical** to baseline; `MIXED=1` matches 11/11 tokens (`## Step 1: Identify the Bugs\n### `) then takes a valid near-tie heading (`Step 1.1` vs `Thread-Safety`) from 16-lane vs 32-lane FP32 reduction order.
+
+---
+
+## Round 7 (Part 1) — High-Priority HIP Stream, DSA Indexer Short-Circuit & CPU `relu²` Fast Path
+
+**Goal:** Quick, lossless wins inspired by `ouroborosofficial/nemochonk-engine` (#3, #4, #5), strictly inside `engine/src/poly/` (0-byte diff on upstream Strata core).
+
+### Changes
+1. **#3 High-priority non-blocking HIP compute stream (`engine/src/poly/engine.cpp`, `STRATA_HIP_HIGH_PRIO_STREAM=1`, default `1`):** creates `st_` with `hipStreamCreateWithPriority(&st, hipStreamNonBlocking, hi)` when the device exposes a priority range; leaves `swap_st_` and `gqa_copy_st_` at default priority so bulk H2D expert DMA does not preempt compute.
+2. **#4 Exact DSA indexer short-circuit (`engine/src/poly/nemochonk.cpp`, `STRATA_NEMO_DSA_SHORT=1`, default `1`):** when `pos + n <= idx_top_k_` (`dense == n`), skips `idx_q_norm`, `B.idx_q_b`, and `B.idx_proj` (dropping `attn_proj` from 5 → 4 matrices at `n == 1`) while still computing & storing `B.idx_keys` for future tokens `>= idx_top_k_`. For partial chunks (`0 < dense < n`), computes indexer queries/weights only for the tail `n - dense` rows.
+3. **#5 CPU `relu²` `s <= 0` fast path (`engine/src/poly/cpu_experts.cpp`):** hoists `inv_limit = 1.f / limit` and skips `std::tanh()` whenever `s <= 0.f` in `ungated_sqrelu`.
+
+### Measured Results (`gfx1200` RX 9060 XT 16 GB, `NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf`)
+- **1k deterministic parity + speed A/B (`tokens_1024.txt`, `--max-context 4096 --window 1 --max-new 64 --vram-reserve-mib 256`):**
+  - `OFF` (`hi_prio=0, dsa_short=0`): `128.7 tok/s` prefill, **`28.60 tok/s`** decode, `30.19 s` wall, `98.5%` VRAM hit, hash `eb9ed4019583d2f3`.
+  - `ON` (`hi_prio=1, dsa_short=1`): **`140.3 tok/s`** prefill (**+9.0%**), `28.48 tok/s` decode (-0.4%), `29.31 s` wall, `98.6%` VRAM hit, hash `eb9ed4019583d2f3` (**EXACT MATCH**).
+- **Realistic C# 64k `--window 4 --lookup 3` (`tokens_realistic.txt`, 290 prompt, 256 gen, non-MTP):**
+  - `--vram-reserve-mib 256` (WDDM pressure guard thrashed `ON` 4× down to `8704 MiB` vs `8896 MiB`):
+    - `OFF`: `31.8 tok/s` prefill, `13.25 tok/s` decode (`89.3%` hit, `769` swaps, `17/44` lookup, `47.92 s` wall).
+    - `ON`:  `32.1 tok/s` prefill, `12.75 tok/s` decode (`87.9%` hit, `601` swaps, `8/23` lookup, `48.72 s` wall).
+  - `--vram-reserve-mib 1024` (both settled cleanly at `arena=9152 MiB`, 2 guard steps):
+    - `OFF`: `32.4 tok/s` prefill, `12.69 tok/s` decode (`88.4%` hit, `625` swaps, `6/23` lookup, `48.67 s` wall).
+    - `ON`:  `32.4 tok/s` prefill, **`13.59 tok/s`** decode (**+7.1%**, `90.1%` hit, `605` swaps, `22/74` lookup, `47.23 s` wall).
+
+---
+
+## Round 7 (Part 2) — Capped MTP VRAM Slots + Confidence Floor & Grouped `n=2..4` `IQ3`/`IQ2_S` Verify
+
+**Goal:** Implement ideas #1 and #2 from `ouroborosofficial/nemochonk-engine` strictly inside `engine/src/poly/` (0-byte diff on upstream Strata core).
+
+### Changes
+1. **#1 Capped MTP VRAM slots (`STRATA_MTP_VRAM_SLOTS`) & confidence floor (`STRATA_MTP_MIN_CONF`):**
+   - `engine/src/poly/engine.cpp`: in `fill_expert_cache()` and `grow_cache()`, caps the number of VRAM expert slots assigned to the draft layer (`il == n_layer_` when `draft_` is true) at `STRATA_MTP_VRAM_SLOTS` (default `-1` = uncapped).
+   - `engine/src/poly/main.cpp`: stops extending the MTP draft chain early when top-1 draft probability drops below `STRATA_MTP_MIN_CONF` (default `0.0f` = disabled) in both CLI and server solo draft loops.
+2. **#2 Grouped `n=2..4` RDNA4 `IQ3_XXS`/`IQ3_S`/`IQ2_S` verify kernels (`STRATA_NEMO_IQ3_GROUPED=1`, default `1`):**
+   - `engine/src/poly/nemochonk_kernels.{hpp,cu}`: added `decode_iq3_up_grouped_kernel<18|21>` (`n_in=768`, 8 lanes/row, 16 rows/block, LDS `sx[4][24]`) and `decode_iq3_down_grouped_kernel<18|21|22>` (`n_in=4096`, 32 lanes/row, 4 rows/block, LDS `sx[4][128]`), decoding each weight block once across up to 4 routes.
+   - `engine/src/poly/nemochonk.cpp`: wired into `moe_ffn()` `launch_chunk()` when `n <= 4 && pc.max_rows <= 4` (quantizing `latent_in_` once to `Q8_1` across resident + streamed chunks).
+
+### Smoke Results (Brave open — directional only, NOT clean final benchmarks)
+`tokens_realistic.txt` (`290` prompt, `--window 4 --lookup 3 --vram-reserve-mib 1024 --ram-experts-mib 2048`):
+- `IQ3_GROUPED=0` (no-MTP, 4k, 64 gen): `4,014` experts in VRAM (`9.0 GiB`), `31.2 tok/s` prefill, `11.24 tok/s` decode (`89.7%` hit, `451` swaps, `13/24` lookup, coherent).
+- `IQ3_GROUPED=1` (no-MTP, 4k, 64 gen): `4,026` experts in VRAM (`9.0 GiB`), `32.0 tok/s` prefill, `10.79 tok/s` decode (`89.2%` hit, `269` swaps, `3/10` lookup, coherent).
+- `MTP` + `STRATA_MTP_VRAM_SLOTS=64 STRATA_MTP_MIN_CONF=0.25` (64k, 128 gen): **`4,010` experts in VRAM (`9.0 GiB`)**, **`32.1 tok/s`** prefill, **`12.21 tok/s`** decode (`90.4%` hit, `1,689` swaps, **`64/127` / 50.4%** accepted, coherent).
+- `MTP` + `STRATA_MTP_VRAM_SLOTS=0 STRATA_MTP_MIN_CONF=0.25` (64k, 128 gen): **`4,027` experts in VRAM (`9.0 GiB`)**, **`31.6 tok/s`** prefill, **`12.27 tok/s`** decode (`89.5%` hit, `1,614` swaps, **`56/90` / 62.2%** accepted, coherent).
+- **Key finding:** capping MTP VRAM slots completely eliminated the prefill/slot regression (`4,010–4,027` main-trunk experts kept, `31.6–32.1 tok/s` cold prefill unchanged vs non-MTP), while the `1,614–1,689` swaps indicate the draft layer is churning the async `PROMOTE` swapper (good next check when benchmarking with Brave closed).
+
+---
+
+## Round 8 — `STRATA_MTP_VRAM_SLOTS=128`, 16 GiB RAM + `--expert-profile`, & `STRATA_NEMO_POOL_CACHE` A/B
+
+- **`dispatch_pair` swap guard (`engine/src/poly/engine.cpp`):** blocks `blk.40` from swapping into VRAM when `STRATA_MTP_VRAM_SLOTS=0`, and restricts `blk.40` to swapping only within its own slots when `> 0`.
+- **4-way decode diagnostic (`tokens_realistic.txt`, 64k, `16 GiB` RAM + warm `--expert-profile`, Brave open):**
+  - No-MTP, `window=4 lookup=3`: `4,055` experts (`9.0 GiB`), `32.5 tok/s` prefill, `10.82 tok/s` decode (`92.0%` hit, `244` swaps, `4/17` lookup).
+  - MTP `VRAM_SLOTS=0`: `3,959` experts (`8.8 GiB`), `20.3 tok/s` prefill, `8.15 tok/s` decode (`94.3%` hit, `1,595` swaps, `83/127` drafts).
+  - MTP **`VRAM_SLOTS=128`**: `3,682` experts (`8.2 GiB`), `30.8 tok/s` prefill, **`12.14 tok/s`** decode (**+49% vs `slots=0`**, `92.9%` hit, `1,400` swaps, `49/90` drafts). Updated `nemochonk-gfx1200-Q2.json` to `STRATA_MTP_VRAM_SLOTS=128`.
+- **Cold-miss RAM pool caching (`Engine::pool_cache_bytes` + `STRATA_NEMO_POOL_CACHE`, opt-in default `0`):**
+  - A/B (`tokens_realistic.txt`, `MTP VRAM_SLOTS=128`, `16 GiB` RAM, warm profile):
+    - `POOL_CACHE=0`: `32.7 tok/s` prefill, **`12.95 tok/s`** decode (`93.0%` hit, `1,402` swaps, `66/93` drafts, `46.08 s` wall).
+    - `POOL_CACHE=1`: `31.2 tok/s` prefill, `10.70 tok/s` decode (**-17.4%**, `93.2%` hit, `1,718` swaps, `55/100` drafts, `48.55 s` wall).
+  - Synchronous 2.3 MiB `std::memcpy` on the decode thread regressed decode; flipped default to `0` (opt-in only).
+
+---
+
+## Round 9 — RDNA4 `IQ2_XXS` (type 16) Routed-Expert Kernels (`decode_iq3_slots` + `decode_iq3_*_grouped`)
+
+- **Model:** `NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf` (`26.96 GiB`, `ffn_up_exps`: 28 × `IQ2_XXS`, `ffn_down_exps`: 26 × `IQ2_XXS` + 2 × `Q2_K`). Fits 100% in `8.6 GiB` VRAM + `14 GiB` RAM (**0 GiB on NVMe**).
+- **Changes (`engine/src/poly/nemochonk_kernels.cu`, `engine/src/poly/nemochonk.cpp`, 0-byte diff on upstream Strata core):**
+  - Added `TYPE == 16` (`IQ2_XXS`, 66 B/256 vals, LDS `iq2xxs_grid[256]` + `ksigns_iq2xs[128]`) to `decode_iq3_up_slots_kernel`, `decode_iq3_down_slots_kernel`, `decode_iq3_up_grouped_kernel`, and `decode_iq3_down_grouped_kernel`.
+- **Measured Results (`tokens_realistic_inst.txt`, 64k, `ram=14336`, `reserve=512`, warm profile, Brave open):**
+  - **GPU-synced `prof=1` (`--window 1 --max-new 32 --no-graphs`):**
+    - `IQ2_XXS=0`: `gpu_launch = 8.98 ms/tok` (`0.2246 ms/layer`), `97.1 tok/s` prefill, `9.28 tok/s` decode, hash `1b041c9ca4a9fb2d`.
+    - `IQ2_XXS=1`: **`gpu_launch = 7.13 ms/tok`** (`0.1782 ms/layer`, **-20.6% / -1.85 ms/tok**), **`101.9 tok/s`** prefill, **`9.94 tok/s`** decode (**+7.1%**), hash `1b041c9ca4a9fb2d` (**EXACT MATCH**).
+  - **Unprofiled `--window 4 --lookup 3` (128 gen):**
+    - `OFF`: `86.5 tok/s` prefill, `17.01 tok/s` decode (`98.1%` hit, `510` swaps, `25/54` lookup).
+    - `ON`:  **`108.9 tok/s`** prefill (**+25.9%**), `16.89 tok/s` decode (`98.3%` hit, `425` swaps, `29/52` lookup).
+  - **New bottleneck exposed:** `cpu_host` is **`15–57 ms/tok`** for only **~3.4 misses/tok (1.2%)** even though 100% of experts are sized for RAM.
+
+---
+
+## Round 10 — `STRATA_NEMO_DECODE_GPU_STREAM=1`: Eliminate Scalar-C CPU Misses (**2.1× Decode!**)
+
+- **Root cause:** `IQ2_XXS` (and `IQ3_XXS`) only have **scalar C** CPU kernels (`dot_iq2_xxs_q8_K_generic` in `engine/src/quant/dot_generic.cpp`), so even 1–3 RAM misses/layer burned **`33.5 ms/tok`** on CPU (`layer_host = 75.3 ms/tok`).
+- **Fix (`engine/src/poly/nemochonk.cpp`, `STRATA_NEMO_DECODE_GPU_STREAM=1`, default `1`, 0-byte diff on upstream Strata core):**
+  - Stages `n == 1` decode misses from RAM (`pool_has` / `read_file`) into pinned `gqa_h_stage_` → DMA's into `gqa_stage_` on `st_` → runs them in the **exact same `decode_iq3_slots` RDNA4 Wave32 DPP launch** as resident VRAM experts.
+  - Promotes up to 2 hot streamed experts directly into cold VRAM slots via fast D2D `cudaMemcpyAsync`.
+- **Measured Results (`NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf`, `tokens_realistic_inst.txt`, 64k, `ram=14336`, `reserve=512`, warm profile, Brave open):**
+  - **`prof2 w=1` (32 gen):**
+    - `STREAM=0`: `cpu_host = 33.54 ms/tok`, `event_wait = 40.41 ms/tok`, `layer_host = 75.27 ms/tok`, **`12.24 tok/s`**, hash `1b041c9ca4a9fb2d`.
+    - `STREAM=1`: **`cpu_host = 0.00 ms/tok`**, **`event_wait = 19.52 ms/tok`**, **`layer_host = 33.80 ms/tok` (-55.1%)**, **`25.85 tok/s` (2.11×!)**, hash `1b041c9ca4a9fb2d` (**EXACT MATCH**).
+  - **Unprofiled `w=4 --lookup 3` (128 gen):**
+    - `STREAM=0`: **`16.27 tok/s`** (`520` swaps, `25/56` lookup).
+    - `STREAM=1`: **`30.30 tok/s` (1.86×!)** (`161` swaps **-69%**, `16/24` lookup, coherent).
