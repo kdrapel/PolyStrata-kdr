@@ -127,6 +127,9 @@ private:
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
     void* dec_hid_q8_ = nullptr;
     void* moe_ev_ = nullptr;
+    void* dec_copy_ev_ = nullptr;
+    void* dec_stage_free_ev_ = nullptr;
+    bool dec_stage_busy_ = false;
     float *h_dec_log_ = nullptr, *h_dec_lat_ = nullptr, *h_dec_cpu_ = nullptr;   // pinned (hmalloc)
     std::vector<int32_t> dec_ids_;
     std::vector<float> dec_w_, dec_tmp_;

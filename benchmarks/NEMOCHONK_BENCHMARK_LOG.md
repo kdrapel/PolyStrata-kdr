@@ -266,3 +266,9 @@ Includes uncommitted parallel pinned staging copy in `nemochonk.hpp` / `nemochon
   - **Unprofiled `w=4 --lookup 3` (128 gen):**
     - `STREAM=0`: **`16.27 tok/s`** (`520` swaps, `25/56` lookup).
     - `STREAM=1`: **`30.30 tok/s` (1.86×!)** (`161` swaps **-69%**, `16/24` lookup, coherent).
+- **`UD-Q2_K_XL` validation (`tokens_realistic_inst.txt`, 64k, `ram=14336`, `reserve=512`, warm profile, Brave open):**
+  - No-MTP, `STREAM=0`: `4,265` experts (`9.5 GiB`), `35.9 tok/s` prefill, `12.16 tok/s` decode (`93.9%` GPU, `652` swaps, `18/46` lookup).
+  - No-MTP, **`STREAM=1`**: `4,260` experts (`9.5 GiB`), `34.2 tok/s` prefill, **`18.01 tok/s`** decode (**+48.1%**, `97.5%` GPU, `748` swaps, `26/47` lookup).
+  - MTP `slots=128`, `STREAM=1`: `4,219` experts (`9.4 GiB`), `33.5 tok/s` prefill, `15.54 tok/s` decode (`96.9%` GPU, `1,396` swaps, `60/104` drafts).
+  - + `eff_min_uses = 0` for `n <= 4` windowed verify GPU streaming: `4,258` experts (`9.5 GiB`), **`36.3 tok/s`** prefill, **`17.59 tok/s`** decode (`97.7%` GPU, `624` swaps, `16/40` lookup, coherent).
+  - Updated `nemochonk-gfx1200-Q2.json` to No-MTP + `ram=14336` + `reserve=512`.

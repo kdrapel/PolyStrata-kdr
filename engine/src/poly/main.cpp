@@ -3549,6 +3549,9 @@ int serve(Session& ss) {
     if (const std::string gpu_pci = engine.gpu_pci_bus_ids(); !gpu_pci.empty()) {
         std::printf(" gpu_pci=%s", gpu_pci.c_str());
     }
+    std::printf(" ram_experts_cap=%d ram_experts_used=%d ram_pool_mib=%lld ram_experts_mib=%lld outside_mib=%lld",
+                engine.ram_experts_cap(), engine.ram_experts_used(), (long long) engine.ram_pool_mib_total(),
+                (long long) engine.ram_experts_mib(), (long long) engine.outside_mib_total());
     std::printf("\n");
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
@@ -3569,6 +3572,24 @@ int serve(Session& ss) {
     };
     int last_cstat_experts = cached_experts;
     long long last_cstat_mib = (long long) (engine.cached_gib() * 1024.0);
+    Clock::time_point last_estat = Clock::now() - std::chrono::seconds(1);
+    const auto maybe_emit_expert_stats = [&](bool force) {
+        if (!force && ms_since(last_estat) < 500.0) return;
+        last_estat = Clock::now();
+        const strata::poly::Stats& st = engine.stats();
+        std::printf("ESTAT expert_slots=%d experts=%d ram_experts_used=%d ram_experts_cap=%d "
+                    "ram_pool_mib=%lld ram_experts_mib=%lld outside_mib=%lld expert_cache_mib=%lld "
+                    "gpu_experts=%lld cpu_experts=%lld batch_cached=%lld batch_staged=%lld "
+                    "swapped_experts=%lld htod_bytes=%lld htod_count=%lld\n",
+                    engine.cached_experts(), engine.total_experts(),
+                    engine.ram_experts_used(), engine.ram_experts_cap(),
+                    (long long) engine.ram_pool_mib_total(), (long long) engine.ram_experts_mib(),
+                    (long long) engine.outside_mib_total(), (long long) (engine.cached_gib() * 1024.0),
+                    (long long) st.gpu_experts, (long long) st.cpu_experts,
+                    (long long) st.batch_cached, (long long) st.batch_staged,
+                    (long long) st.swapped_experts, (long long) st.htod_bytes, (long long) st.htod_count);
+        std::fflush(stdout);
+    };
     const auto sync_cstat_seen = [&]() {
         last_cstat_experts = engine.cached_experts();
         last_cstat_mib = (long long) (engine.cached_gib() * 1024.0);
@@ -3585,7 +3606,9 @@ int serve(Session& ss) {
                     cur_exp, tot, (tot == 0 || cur_exp >= tot) ? 1 : 0, cur_mib,
                     (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib());
         std::fflush(stdout);
+        maybe_emit_expert_stats(true);
     };
+    maybe_emit_expert_stats(true);
     const std::function<void()> on_cache_change = [&]() { maybe_emit_cache(); };
     bool bdec_open = false;
     Clock::time_point bdec_t0;
@@ -6009,6 +6032,7 @@ int serve(Session& ss) {
                     [&](int32_t t) {
                         first = t;
                         std::printf("T %d\n", (int) t);
+                        maybe_emit_expert_stats(false);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
@@ -6025,6 +6049,7 @@ int serve(Session& ss) {
                             if (ss.trace_events) trace_prefill_chunk(at, total);
                             std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
                                         ms > 0.0 ? 1000.0 * (double) (at - resume) / ms : 0.0);
+                            maybe_emit_expert_stats(false);
                         }
                         std::fflush(stdout);
                     },
@@ -6113,6 +6138,7 @@ int serve(Session& ss) {
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
+        maybe_emit_expert_stats(true);
         engine.trim();
         maybe_emit_cache();
         ss.kept.release();
@@ -6260,6 +6286,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     std::atomic<bool> stop{false};
     std::string out;
     ss.reads_logits = top_probs > 0;
+    ss.engine.trim();
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {

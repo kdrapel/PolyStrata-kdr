@@ -460,6 +460,7 @@ function render(m) {
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.bottleneck);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
+  if (window.StrataStatsDock) StrataStatsDock.update(m);
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -1514,6 +1515,7 @@ async function start() {
   loadHealth().then(loadMcp);
   loadModels();
   showTab(location.hash.slice(1) || "monitor");
+  if (window.StrataStatsDock) StrataStatsDock.init();
   poll();
   requestAnimationFrame(fitHeader);
 }

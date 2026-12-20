@@ -1881,6 +1881,7 @@ class StrataEngine:
         self.last = {}
         if "_info_lock" not in self.__dict__:  # restart re-enters __init__ on the same engine
             self._info_lock = threading.Lock()
+            self.expert_stats = {}
         start_info = {}                  # Build this process's INFO snapshot privately until READY.
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
@@ -2190,6 +2191,15 @@ class StrataEngine:
                 with cv:
                     cv.notify_all()
 
+    def _update_expert_stats(self, proc, fields):
+        updates = {k: v for k, v in fields.items() if type(v) is int}
+        if not updates:
+            return
+        with self._info_lock:
+            if self.proc is not proc:
+                return
+            self.expert_stats = {**getattr(self, "expert_stats", {}), **updates}
+
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
@@ -2254,6 +2264,9 @@ class StrataEngine:
                 continue
             if line.startswith("CSTAT "):
                 self._update_cache_info(proc, self._cache_fields(line))
+                continue
+            if line.startswith("ESTAT "):
+                self._update_expert_stats(proc, self._cache_fields(line))
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -10170,8 +10183,10 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            self._estat_prev = None
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(),
+                                                    **self._expert_transfer_rates()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -10220,6 +10235,27 @@ class Service:
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+
+    def _expert_transfer_rates(self):
+        """Instantaneous HtoD expert transfer rate (MB/s) and swaps/s from ESTAT counters."""
+        est = getattr(self.engine, "expert_stats", None)
+        if not isinstance(est, dict) or not est:
+            self._estat_prev = None
+            return {"htod_mb_s": 0.0, "swaps_s": 0.0}
+        now = time.monotonic()
+        hb = est.get("htod_bytes")
+        sw = est.get("swapped_experts")
+        cur_hb = hb if isinstance(hb, int) and not isinstance(hb, bool) else 0
+        cur_sw = sw if isinstance(sw, int) and not isinstance(sw, bool) else 0
+        prev = getattr(self, "_estat_prev", None)
+        self._estat_prev = (now, cur_hb, cur_sw)
+        if prev is None:
+            return {"htod_mb_s": 0.0, "swaps_s": 0.0}
+        pt, phb, psw = prev
+        dt = now - pt
+        if dt <= 0 or cur_hb < phb or cur_sw < psw:
+            return {"htod_mb_s": 0.0, "swaps_s": 0.0}
+        return {"htod_mb_s": (cur_hb - phb) / dt / 1048576.0, "swaps_s": (cur_sw - psw) / dt}
 
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
@@ -10321,10 +10357,45 @@ class Service:
         static = dict(tel["static"])
         if self.server_ip:                                # About > This PC: the PC's real network IP (no port)
             static["server_ip"] = self.server_ip
+        est = getattr(self.engine, "expert_stats", None)
+        if not isinstance(est, dict):
+            est = {}
+        ev = est.get("expert_slots", engine.get("expert_slots"))
+        et = est.get("experts", engine.get("experts"))
+        er_used = est.get("ram_experts_used", engine.get("ram_experts_used"))
+        er_cap = est.get("ram_experts_cap", engine.get("ram_experts_cap"))
+        is_int = lambda x: isinstance(x, int) and not isinstance(x, bool)
+        if is_int(et) and is_int(ev) and is_int(er_used):
+            edisk = max(0, et - ev - er_used)
+        elif is_int(et) and is_int(ev) and er_used is None:
+            edisk = max(0, et - ev)
+        else:
+            edisk = None
+        experts = {
+            "vram": ev,
+            "total": et,
+            "ram_used": er_used,
+            "ram_cap": er_cap,
+            "ram_experts_mib": est.get("ram_experts_mib", engine.get("ram_experts_mib")),
+            "ram_pool_mib": est.get("ram_pool_mib", engine.get("ram_pool_mib")),
+            "outside_mib": est.get("outside_mib", engine.get("outside_mib")),
+            "vram_mib": est.get("expert_cache_mib", engine.get("expert_cache_mib")),
+            "disk": edisk,
+            "gpu_experts": est.get("gpu_experts"),
+            "cpu_experts": est.get("cpu_experts"),
+            "batch_cached": est.get("batch_cached"),
+            "batch_staged": est.get("batch_staged"),
+            "swapped_experts": est.get("swapped_experts"),
+            "htod_bytes": est.get("htod_bytes"),
+            "htod_count": est.get("htod_count"),
+            "htod_mb_s": tel["now"].get("htod_mb_s"),
+            "swaps_s": tel["now"].get("swaps_s"),
+        }
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static": static, "history": tel["history"],
+                "experts": experts,
                 "bottleneck": diagnose_bottleneck(live, tel["now"], engine), "time": now}
 
     def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:

@@ -893,6 +893,12 @@ public:
     int64_t ram_experts_mib() const { return opt_.ram_experts_mib; }
     bool pool_uncached() const { return pool_uncached_; }
     size_t pool_mib() const { return pool_bytes_ >> 20; }
+    int ram_experts_cap() const;
+    int ram_experts_used() const;
+    int64_t ram_pool_mib_total() const;
+    int64_t outside_mib_total() const {
+        return (int64_t) (outside_bytes_ >> 20) + (next_ ? next_->outside_mib_total() : 0);
+    }
     double outside_gib() const { return double(outside_bytes_) / double(1ull << 30); }
     bool cold_lut_file_backed() const { return cold_lut_mapped_ != nullptr; }
     bool cold_lut_active() const { return cold_lut_mapped_ || !cold_lut_entries_.empty(); }
@@ -3044,6 +3050,8 @@ protected:
     std::vector<PoolRead> pool_reads_;   ///< pool_take()'s experts to read into their slots now
     void pool_take(const Layer& L, int il, CpuExpert* host, int n);
     bool pool_cache_bytes(int il, int e, const void* src, size_t bytes);
+    void pool_touch(int il, int e);
+    void pool_queue_async(int il, int e);
     void pool_read(const Layer& L, PoolRead& r);
     void pool_fill();
     int first_moe_layer() const;

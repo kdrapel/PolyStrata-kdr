@@ -4874,6 +4874,78 @@ int Engine::stage_total_experts(int stage) const {
     return e ? e->n_moe_ * e->n_expert_ : 0;
 }
 
+int Engine::ram_experts_used() const {
+    int own = 0;
+    if (opt_.ram_experts_mib == -1) {
+        own = std::max(0, n_moe_ * n_expert_ - cached_);
+    } else {
+        const size_t ne = (size_t) n_expert_;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (L.slot.size() < (size_t) n_expert_) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (L.slot[(size_t) e]) continue;
+                const size_t i = il * ne + (size_t) e;
+                const bool in_kept = !kept_.empty() && kept_[i];
+                const bool in_pool = !pool_of_.empty() && pool_of_[i] >= 0;
+                const bool in_warm = !warm_pin_.empty() && warm_pin_[i] != nullptr;
+                const bool in_lut = has_cold_lut((int) il, e);
+                if (in_kept || in_pool || in_warm || in_lut) ++own;
+            }
+        }
+    }
+    return own + (next_ ? next_->ram_experts_used() : 0);
+}
+
+int Engine::ram_experts_cap() const {
+    const int outside = std::max(0, n_moe_ * n_expert_ - cached_);
+    int own = 0;
+    if (opt_.ram_experts_mib == -1) {
+        own = outside;
+    } else {
+        const size_t ne = (size_t) n_expert_;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (L.slot.size() < (size_t) n_expert_) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (L.slot[(size_t) e]) continue;
+                const size_t i = il * ne + (size_t) e;
+                const bool in_kept = !kept_.empty() && kept_[i];
+                const bool in_warm = !warm_pin_.empty() && warm_pin_[i] != nullptr;
+                const bool in_lut = has_cold_lut((int) il, e);
+                if (in_kept || in_warm || in_lut) ++own;
+            }
+        }
+        for (const auto& ps : pool_sizes_) own += (int) ps.n;
+        own = std::min(own, outside);
+    }
+    return own + (next_ ? next_->ram_experts_cap() : 0);
+}
+
+int64_t Engine::ram_pool_mib_total() const {
+    uint64_t own_bytes = 0;
+    if (opt_.ram_experts_mib == -1) {
+        own_bytes = (uint64_t) outside_bytes_;
+    } else {
+        const size_t ne = (size_t) n_expert_;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (L.slot.size() < (size_t) n_expert_) continue;
+            const uint64_t exp_bytes = (uint64_t) (L.gu2() + L.d_bytes);
+            for (int e = 0; e < n_expert_; ++e) {
+                if (L.slot[(size_t) e]) continue;
+                const size_t i = il * ne + (size_t) e;
+                const bool in_kept = !kept_.empty() && kept_[i];
+                const bool in_warm = !warm_pin_.empty() && warm_pin_[i] != nullptr;
+                const bool in_lut = has_cold_lut((int) il, e);
+                if (in_kept && !in_warm && !in_lut) own_bytes += exp_bytes;
+            }
+        }
+        own_bytes += (uint64_t) pool_bytes_ + (uint64_t) cold_lut_bytes_ + (uint64_t) warm_pin_bytes_;
+    }
+    return (int64_t) (own_bytes >> 20) + (next_ ? next_->ram_pool_mib_total() : 0);
+}
+
 bool Engine::stage_bell_active(int stage, int n) const {
     const Engine* e = stage_at(stage);
     return e ? e->bell_on(n) : false;
@@ -6915,11 +6987,27 @@ void Engine::fill_expert_cache() {
         const char* v = std::getenv("STRATA_MTP_VRAM_SLOTS");
         return (v && *v) ? std::atoi(v) : -1;
     }();
+    static const bool mtp_pin = [] {
+        const char* v = std::getenv("STRATA_MTP_PIN");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
     int draft_taken = 0;
     std::vector<Cand> taken;
     size_t room = arena;
+    if (draft_ && mtp_pin) {
+        for (const Cand& c : cands) {
+            if (c.il != n_layer_) continue;
+            if (mtp_vram_slots >= 0 && draft_taken >= mtp_vram_slots) break;
+            if (c.bytes > room) continue;
+            room -= c.bytes;
+            ++draft_taken;
+            taken.push_back(c);
+        }
+        if (draft_taken > 0)
+            std::fprintf(stderr, "strata-poly: pinned %d MTP draft experts in VRAM (STRATA_MTP_PIN=1)\n", draft_taken);
+    }
     for (const Cand& c : cands) {
-        if (draft_ && c.il == n_layer_ && mtp_vram_slots >= 0 && draft_taken >= mtp_vram_slots) continue;
+        if (draft_ && c.il == n_layer_ && (mtp_pin || (mtp_vram_slots >= 0 && draft_taken >= mtp_vram_slots))) continue;
         if (c.bytes > room) continue;   // a smaller expert of another layer may still fit
         room -= c.bytes;
         if (draft_ && c.il == n_layer_) ++draft_taken;
@@ -10071,6 +10159,11 @@ void Engine::follow(int written) {
             const char* v = std::getenv("STRATA_MTP_VRAM_SLOTS");
             return (v && *v) ? std::atoi(v) : -1;
         }();
+        static const bool mtp_pin = [] {
+            const char* v = std::getenv("STRATA_MTP_PIN");
+            return v && *v && std::strcmp(v, "0") != 0;
+        }();
+        if (draft_ && mtp_pin && out_il == n_layer_) return;
         if (draft_ && in_il == n_layer_ && mtp_vram_slots >= 0) {
             if (mtp_vram_slots == 0 || out_il != n_layer_) return;
         }
@@ -13782,7 +13875,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     };
     std::vector<Cand> cands;
     for (size_t il = 0; il < layers_.size(); ++il) {
-        if (!layers_[il].moe) continue;
+        if (layers_[il].slot.size() < ne) continue;
         for (size_t e = 0; e < ne; ++e) {
             const size_t i = il * ne + e;
             if (layers_[il].slot[e] || (!warm_pin_.empty() && warm_pin_[i]) || has_cold_lut((int) il, (int) e)) continue;
@@ -13993,7 +14086,7 @@ bool Engine::init_unbounded_cold_pool(bool lazy) {
     size_t total_outside = 0;
     for (size_t il = 0; il < layers_.size(); ++il) {
         const Layer& L = layers_[il];
-        if (!L.moe) continue;
+        if (L.slot.size() < (size_t) n_expert_) continue;
         const size_t c = pool_size_of_[il];
         size_t layer_outside = 0;
         for (int e = 0; e < n_expert_; ++e) {
@@ -14074,7 +14167,7 @@ void Engine::pool_fill() {
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<int64_t, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
-        if (layers_[il].moe)
+        if (layers_[il].slot.size() >= ne)
             for (size_t e = 0; e < ne; ++e)
                 if (!layers_[il].slot[e] && (kept_.empty() || !kept_[il * ne + e]) &&
                     !has_cold_lut((int) il, (int) e))
@@ -14244,7 +14337,7 @@ void Engine::pool_reseed() {
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<float, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
-        if (layers_[il].moe)
+        if (layers_[il].slot.size() >= ne)
             for (size_t e = 0; e < ne; ++e)
                 if (!layers_[il].slot[e] && (kept_.empty() || !kept_[il * ne + e]) &&
                     !has_cold_lut((int) il, (int) e) && prompt_use_[il * ne + e] > 0.f)
@@ -14746,6 +14839,30 @@ const uint8_t* Engine::pool_has(int il, int e) const {
     const int32_t v = pool_ ? pool_of_[(size_t) il * n_expert_ + (size_t) e] : -1;
     if (v < 0 || pool_state_[(size_t) v].load(std::memory_order_acquire) != 0) return nullptr;
     return pool_at((size_t) v);
+}
+
+void Engine::pool_touch(int il, int e) {
+    if (!pool_ || il < 0 || (size_t) il >= layers_.size() || e < 0 || e >= n_expert_) return;
+    const int32_t v = pool_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+    if (v < 0) return;
+    pool_ref_[(size_t) v] = 1;
+    pool_tick_[(size_t) v] = pool_now_;
+}
+
+void Engine::pool_queue_async(int il, int e) {
+    if (!pool_ || pool_threads_.empty() || il < 0 || (size_t) il >= layers_.size() || e < 0 || e >= n_expert_) return;
+    if (pool_n_.load(std::memory_order_relaxed) >= 256) return;
+    const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+    if (layers_[(size_t) il].slot[(size_t) e] || pool_of_[x] >= 0) return;
+    ++pool_now_;
+    const size_t v = pool_victim(il);
+    if (v == SIZE_MAX) return;
+    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+    pool_who_[v] = (int64_t) x;
+    pool_of_[x] = (int32_t) v;
+    pool_tick_[v] = pool_now_ + 4;
+    pool_ref_[v] = 0;
+    pool_queue(layers_[(size_t) il], (size_t) e, (int32_t) v);
 }
 
 void Engine::pool_read(const Layer& L, PoolRead& r) {

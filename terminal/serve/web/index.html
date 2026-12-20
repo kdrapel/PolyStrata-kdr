@@ -42,6 +42,10 @@
 
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
+  <button class="st-btn st-btn--secondary stats-dock-toggle" id="stats-dock-btn" type="button"
+          aria-pressed="false" aria-controls="stats-dock" title="Show or hide live statistics panel">
+    <svg class="st-icon st-icon--sm" aria-hidden="true"><use href="web/sprite.svg#i-activity"/></svg><span>Stats</span>
+  </button>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
@@ -267,9 +271,126 @@
   </section>
 </main>
 
+<div class="stats-splitter" id="stats-splitter" role="separator" aria-orientation="horizontal"
+     aria-label="Resize statistics panel" title="Drag to resize · Double-click to reset to 30%" tabindex="0" hidden>
+  <span class="stats-splitter__grip" aria-hidden="true"></span>
+</div>
+
+<aside class="stats-dock" id="stats-dock" aria-label="Live statistics" hidden>
+  <div class="stats-dock__bar">
+    <div class="stats-dock__meta">
+      <span class="stats-dock__dot" id="sd-dot" data-state="idle" aria-hidden="true"></span>
+      <span class="stats-dock__model" id="sd-model">PolyStrata</span>
+      <span class="stats-dock__sep" aria-hidden="true">·</span>
+      <span class="stats-dock__state" id="sd-state">Idle</span>
+    </div>
+    <div class="stats-dock__controls">
+      <span class="stats-dock__win-label">Window</span>
+      <div class="stats-dock__win-group" role="group" aria-label="Graph time window">
+        <button class="st-btn st-btn--secondary stats-dock__step" id="sd-win-dec" type="button" aria-label="Decrease time window" title="Decrease window">&minus;</button>
+        <span class="stats-dock__win-val" id="sd-win-val">30s</span>
+        <button class="st-btn st-btn--secondary stats-dock__step" id="sd-win-inc" type="button" aria-label="Increase time window" title="Increase window">+</button>
+      </div>
+      <button class="st-btn st-btn--secondary stats-dock__reset" id="sd-reset" type="button"
+              title="Reset graphs and cumulative stats to 0">Reset</button>
+      <button class="st-btn st-btn--icon stats-dock__close" id="sd-close" type="button" aria-label="Hide statistics panel" title="Hide statistics panel">
+        <span aria-hidden="true">&times;</span>
+      </button>
+    </div>
+  </div>
+  <div class="stats-dock__body">
+    <section class="stats-dock__col stats-dock__col--decode" aria-label="Decode speed">
+      <div class="sd-head">
+        <span class="sd-label">DECODE</span>
+        <span class="sd-mode" id="sd-decode-mode">idle</span>
+        <span class="sd-hover" id="sd-decode-hover"></span>
+      </div>
+      <div class="sd-big">
+        <span class="sd-big__num sd-big__num--decode" id="sd-decode-val">&ndash;</span>
+        <span class="sd-big__unit">tok/s</span>
+      </div>
+      <div class="sd-sub" id="sd-decode-sub">Waiting for samples</div>
+      <div class="sd-chart-wrap" id="sd-decode-wrap">
+        <svg class="sd-chart sd-chart--decode" id="sd-decode-chart" viewBox="0 0 300 72" preserveAspectRatio="none" aria-hidden="true">
+          <line class="sd-grid" x1="0" y1="6" x2="300" y2="6"/>
+          <line class="sd-grid" x1="0" y1="36" x2="300" y2="36"/>
+          <line class="sd-grid" x1="0" y1="66" x2="300" y2="66"/>
+          <path class="sd-area" d=""/>
+          <path class="sd-line" d=""/>
+          <line class="sd-cursor" x1="0" y1="0" x2="0" y2="72" hidden/>
+        </svg>
+        <span class="sd-peak" id="sd-decode-peak">0</span>
+        <div class="sd-axis">
+          <span id="sd-decode-t0">&minus;30s</span>
+          <span>now</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="stats-dock__col stats-dock__col--prefill" aria-label="Prefill speed">
+      <div class="sd-head">
+        <span class="sd-label">PREFILL</span>
+        <span class="sd-mode" id="sd-prefill-mode">last</span>
+        <span class="sd-hover" id="sd-prefill-hover"></span>
+      </div>
+      <div class="sd-big">
+        <span class="sd-big__num sd-big__num--prefill" id="sd-prefill-val">&ndash;</span>
+        <span class="sd-big__unit">tok/s</span>
+      </div>
+      <div class="sd-sub" id="sd-prefill-sub">No prompt read yet</div>
+      <div class="sd-chart-wrap" id="sd-prefill-wrap">
+        <svg class="sd-chart sd-chart--prefill" id="sd-prefill-chart" viewBox="0 0 300 72" preserveAspectRatio="none" aria-hidden="true">
+          <line class="sd-grid" x1="0" y1="6" x2="300" y2="6"/>
+          <line class="sd-grid" x1="0" y1="36" x2="300" y2="36"/>
+          <line class="sd-grid" x1="0" y1="66" x2="300" y2="66"/>
+          <path class="sd-area" d=""/>
+          <path class="sd-line" d=""/>
+          <line class="sd-cursor" x1="0" y1="0" x2="0" y2="72" hidden/>
+        </svg>
+        <span class="sd-peak" id="sd-prefill-peak">0</span>
+        <div class="sd-axis">
+          <span id="sd-prefill-t0">&minus;30s</span>
+          <span>now</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="stats-dock__col stats-dock__col--experts" aria-label="Experts and offloading">
+      <div class="sd-head">
+        <span class="sd-label">EXPERTS &amp; OFFLOAD</span>
+        <span class="sd-mode" id="sd-exp-total">&ndash;</span>
+      </div>
+      <div class="sd-res-tiles">
+        <div class="sd-tile sd-tile--vram">
+          <span class="sd-tile__k"><span class="sd-swatch sd-swatch--vram"></span>VRAM</span>
+          <span class="sd-tile__v" id="sd-exp-vram-pct">&ndash;</span>
+          <span class="sd-tile__sub" id="sd-exp-vram-sub">&ndash;</span>
+        </div>
+        <div class="sd-tile sd-tile--ram">
+          <span class="sd-tile__k"><span class="sd-swatch sd-swatch--ram"></span>RAM</span>
+          <span class="sd-tile__v" id="sd-exp-ram-pct">&ndash;</span>
+          <span class="sd-tile__sub" id="sd-exp-ram-sub">&ndash;</span>
+        </div>
+        <div class="sd-tile sd-tile--disk">
+          <span class="sd-tile__k"><span class="sd-swatch sd-swatch--disk"></span>Disk</span>
+          <span class="sd-tile__v" id="sd-exp-disk-pct">&ndash;</span>
+          <span class="sd-tile__sub" id="sd-exp-disk-sub">&ndash;</span>
+        </div>
+      </div>
+      <div class="sd-res-bar" aria-label="Expert residency breakdown">
+        <span class="sd-res-seg sd-res-seg--vram" id="sd-exp-bar-vram" style="width:0%"></span>
+        <span class="sd-res-seg sd-res-seg--ram" id="sd-exp-bar-ram" style="width:0%"></span>
+        <span class="sd-res-seg sd-res-seg--disk" id="sd-exp-bar-disk" style="width:0%"></span>
+      </div>
+      <div class="sd-facts" id="sd-exp-facts"></div>
+    </section>
+  </div>
+</aside>
+
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
 <script src="web/i18n.js"></script>
 <script src="web/experts.js"></script>
+<script src="web/stats-dock.js"></script>
 <script src="web/app.js"></script>
 </body>
 </html>
