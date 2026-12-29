@@ -234,7 +234,7 @@ TEKKEN_PATTERNS = {"tekken": TEKKEN_PATTERN, "tekken-num3": TEKKEN_NUM3_PATTERN}
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
                 "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN, **TEKKEN_PATTERNS}
-PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
+PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "hy_v4": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
 # Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
 # where ~201 entries cannot be reached via BPE merge chains alone).  Tekken also sets it.
@@ -311,6 +311,12 @@ class Tokenizer:
         self.raw = pre in RAW
         self.token_types = token_types
         self.special_ids = special_ids or {}
+        if pre == "hy_v4":
+            self.special_ids = dict(self.special_ids)
+            for name in ("bos", "eos", "padding"):
+                value = self.special_ids.get(f"tokenizer.ggml.{name}_token_id")
+                if value is not None:
+                    self.special_ids.setdefault(name, int(value))
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
