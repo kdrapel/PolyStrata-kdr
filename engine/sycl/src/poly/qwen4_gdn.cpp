@@ -7,6 +7,7 @@
 // sums in the same order.  A row quantized here has the bytes native_quantize_q8_1() gives it (mmvq.cpp's
 // quantize_one()), as on CUDA.  Also the B6 mode of native_mmvq.hpp, which Qwen4 sets.
 #include "dev.hpp"
+#include "poly_env.hpp"
 #include "q4_split_view.hpp"
 
 #include "poly/qwen4_kernels.hpp"
@@ -142,8 +143,8 @@ inline void state_reg(const Cu& c, const float* qkv, const float* decay, const f
 // arithmetic is state_reg()'s, step for step (the same fmas, the same warp_sum()s), so the state and the output have its
 // bits.  A prompt's 4,096 columns then fit the card at once (one sub-group a column is several waves of sub-groups, each
 // walking every token), the columns' chains run side by side, and a token's q and k are loaded once for COLS columns.
-// No snapshots: the verify windows keep state_reg().
-template <int PER, int COLS>
+// No snapshots: the verify windows keep state_reg().  RS: the columns' sums by warp_sums<COLS>() (the same bits).
+template <int PER, int COLS, bool RS = false>
 inline void state_reg_cols(const Cu& c, const float* qkv, const float* decay, const float* share, float* s, float* out,
                            int dim, int n_head, int k_heads, int rows) {
     const int sgs = c.dx() / WARP;                       // sub-groups a work-group
@@ -190,8 +191,16 @@ inline void state_reg_cols(const Cu& c, const float* qkv, const float* decay, co
 #pragma unroll
             for (int k = 0; k < PER; ++k) sk[i] = sycl::fma(da * st[i][k], ka[k], sk[i]);
         }
+        if constexpr (RS) {
+            // warp_sums<COLS>(): each column's warp_sum() bits; lane (col * WARP / COLS) holds column col's sum
+            int scol;
+            const float t = warp_sums<COLS>(sk, lane, scol);
 #pragma unroll
-        for (int i = 0; i < COLS; ++i) sk[i] = warp_sum(sk[i]);
+            for (int i = 0; i < COLS; ++i) sk[i] = shfl(t, i * (WARP / COLS));
+        } else {
+#pragma unroll
+            for (int i = 0; i < COLS; ++i) sk[i] = warp_sum(sk[i]);
+        }
         float o[COLS];
 #pragma unroll
         for (int i = 0; i < COLS; ++i) {
@@ -204,13 +213,19 @@ inline void state_reg_cols(const Cu& c, const float* qkv, const float* decay, co
                 o[i] = sycl::fma(nv, qa[k], o[i]);
             }
         }
+        if constexpr (RS) {
+            int ocol;
+            const float t = warp_sums<COLS>(o, lane, ocol);
+            if ((lane & (WARP / COLS - 1)) == 0) po[ocol - lane] = t;   // po points at column j0 + lane
+        } else {
 #pragma unroll
-        for (int i = 0; i < COLS; ++i) o[i] = warp_sum(o[i]);
-        if (lane < COLS) {   // lane i writes column j0 + i
-            float v = o[0];
+            for (int i = 0; i < COLS; ++i) o[i] = warp_sum(o[i]);
+            if (lane < COLS) {   // lane i writes column j0 + i
+                float v = o[0];
 #pragma unroll
-            for (int i = 1; i < COLS; ++i) v = lane == i ? o[i] : v;
-            *po = v;
+                for (int i = 1; i < COLS; ++i) v = lane == i ? o[i] : v;
+                *po = v;
+            }
         }
         po += d_inner;
 #pragma unroll
@@ -639,21 +654,31 @@ int g_gdn_cols_force = -1;
 int q4_gdn_cols() {
     if (g_gdn_cols_force >= 0) return g_gdn_cols_force;
     static const int n = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_GDN_COLS");
-        if (!v || !*v) return 4;
+        const char* v = strata::poly::env::env_nonempty_str("STRATA_SYCL_Q4_GDN_COLS");
+        if (!v) return 4;
         const int c = std::atoi(v);
         return c == 2 || c == 4 || c == 8 ? c : 0;
     }();
     return n;
 }
 
+// The four-column update sums its columns with warp_sums<4>() (dev.hpp: each column's warp_sum() bits, 6 exchanges
+// for the four in place of 20) and then takes the four sums from the lanes that hold them: the same bits
+// (poly_tests/gdn_sig_test.cpp), about a third less time on an Arc B390 (4,096 tokens: 20.5 -> 13.5 ms a call).
+// STRATA_SYCL_Q4_GDN_RS=0 sums each column with warp_sum(); q4_gdn_rs_force() (the tests) wins over the environment.
+int g_gdn_rs_force = -1;
+bool q4_gdn_rs() {
+    if (g_gdn_rs_force >= 0) return g_gdn_rs_force != 0;
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_SYCL_Q4_GDN_RS", true, strata::poly::env::BoolParse::NonZeroFirst);
+    return on;
+}
+
 // STRATA_SYCL_Q4_GDN_CHUNK=1 (opt-in): a prompt batch of 64 tokens or more takes basic.cpp's chunked scan in place of
 // the token-by-token recurrence.  Its products are tf32, so the logits are not the recurrence's bits.
 bool q4_gdn_chunk_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_Q4_GDN_CHUNK");
-        return v && v[0] == '1';
-    }();
+    static const bool on =
+        strata::poly::env::env_flag_default("STRATA_SYCL_Q4_GDN_CHUNK", false, strata::poly::env::BoolParse::OneFirst);
     return on;
 }
 }  // namespace
@@ -661,6 +686,7 @@ bool q4_gdn_chunk_on() {
 // For poly_tests/gdn_sig_test.cpp (declared there): 2, 4 or 8 takes state_reg_cols<N>, 0 state_reg(), whatever the
 // environment says; -1 follows STRATA_SYCL_Q4_GDN_COLS again
 void q4_gdn_cols_force(int v) { g_gdn_cols_force = v; }
+void q4_gdn_rs_force(int v) { g_gdn_rs_force = v; }
 
 void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
                       const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
@@ -681,15 +707,19 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
     } else if (const int cols = q4_gdn_cols(); cols > 0 && !snap && dim == 128 && rows > 1) {
         constexpr int kSgs = 4;   // sub-groups a work-group
         const int wgs = n_head * (dim / (cols * kSgs));
-        auto go = [&](auto cols_c) {
+        auto go = [&](auto cols_c, auto rs_c) {
             constexpr int C = decltype(cols_c)::value;
-            q(stream).parallel_for(grid(wgs, 1, 1, kSgs * WARP), [=](sycl::nd_item<3> it) STRATA_SG32 {
-                state_reg_cols<4, C>(Cu{it}, qc, decay, share, s, out, dim, n_head, k_heads, rows);
+            constexpr bool RS = decltype(rs_c)::value;
+            const int wgs_c = n_head * (dim / (C * kSgs));
+            q(stream).parallel_for(grid(wgs_c, 1, 1, kSgs * WARP), [=](sycl::nd_item<3> it) STRATA_SG32 {
+                state_reg_cols<4, C, RS>(Cu{it}, qc, decay, share, s, out, dim, n_head, k_heads, rows);
             });
         };
-        if (cols == 2) go(std::integral_constant<int, 2>{});
-        else if (cols == 4) go(std::integral_constant<int, 4>{});
-        else go(std::integral_constant<int, 8>{});
+        (void) wgs;
+        if (cols == 2) go(std::integral_constant<int, 2>{}, std::false_type{});
+        else if (cols == 4 && q4_gdn_rs()) go(std::integral_constant<int, 4>{}, std::true_type{});
+        else if (cols == 4) go(std::integral_constant<int, 4>{}, std::false_type{});
+        else go(std::integral_constant<int, 8>{}, std::false_type{});
     } else {
         per_switch(dim / WARP, [&](auto per_c) {
             constexpr int PER = decltype(per_c)::value;
@@ -747,8 +777,7 @@ int g_b6_rows = -1;
 void native_mmvq_set_b6_rows(int mode) { g_b6_rows = mode; }
 int native_mmvq_b6_rows() {
     if (g_b6_rows < 0) {
-        const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
-        g_b6_rows = v ? std::atoi(v) : 0;
+        g_b6_rows = strata::poly::env::env_int_atoi_clamped("STRATA_B6_MMVQ_ROWS", 0, INT_MIN, INT_MAX);
     }
     return g_b6_rows;
 }

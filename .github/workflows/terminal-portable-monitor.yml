@@ -15,6 +15,7 @@ on:
       - terminal/requirements-monitor.txt
       - LICENSE
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/terminal-portable-monitor.yml
       - tools/packaging/monitor_bundle.py
@@ -32,16 +33,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: terminal-portable-monitor-${{ github.ref }}
+  # Ignore unrelated labels without cancelling an active check on this PR.
+  group: terminal-portable-monitor-${{ github.event_name }}-${{ github.event.action == 'labeled' && (!github.event.pull_request.draft || github.event.label.name != 'run-ci') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   client:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 4
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.11']
@@ -83,9 +90,27 @@ jobs:
                           '--bundle', str(bundle), '--report', str(report)], check=True)
           print(report.read_text())
           PY
+      - name: Cache optional Textual dependency
+        if: matrix.python == '3.11'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/py-pkg-cache
+          key: py-pkgs-${{ runner.os }}-py${{ matrix.python }}-monitor-${{ hashFiles('terminal/requirements-monitor.txt') }}
+          restore-keys: |
+            py-pkgs-${{ runner.os }}-py${{ matrix.python }}-monitor-
       - name: Install optional Textual dependency
         if: matrix.python == '3.11'
-        run: python -m pip install -r terminal/requirements-monitor.txt
+        shell: bash
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/uv
+          PIP_CACHE_DIR: ${{ runner.temp }}/py-pkg-cache/pip
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            py_exe="$(python -c 'import sys; print(sys.executable)')"
+            uv pip install --system --python "$py_exe" -r terminal/requirements-monitor.txt || python -m pip install -r terminal/requirements-monitor.txt
+          else
+            python -m pip install -r terminal/requirements-monitor.txt
+          fi
       - name: Smoke test packaged interactive Overview
         if: matrix.python == '3.11'
         shell: bash

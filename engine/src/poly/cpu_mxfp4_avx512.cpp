@@ -108,7 +108,8 @@ void dot_mxfp4_q8_0_rows_impl(int n, const void* STRATA_RESTRICT vx, const void*
     }
 }
 
-void dot_mxfp4_q8_0_rows(int n, int rows, float* s, const void* w, const void* const* a) {
+void dot_mxfp4_q8_0_rows(int n, int rows, float* s, const void* w,
+                         const void* const* a) {
     int r = 0;
     while (rows - r >= 8) {
         dot_mxfp4_q8_0_rows_impl<8, false>(n, w, a + r, nullptr, s + r);
@@ -125,8 +126,8 @@ void dot_mxfp4_q8_0_rows(int n, int rows, float* s, const void* w, const void* c
     if (rows - r >= 1) dot_mxfp4_q8_0_rows_impl<1, false>(n, w, a + r, nullptr, s + r);
 }
 
-void dot_mxfp4_q8_0_rows_scaled(int n, int rows, float* s, const void* w, const void* const* a,
-                                const float* const* dy) {
+void dot_mxfp4_q8_0_rows_scaled(int n, int rows, float* s, const void* w,
+                                const void* const* a, const float* const* dy) {
     int r = 0;
     while (rows - r >= 8) {
         dot_mxfp4_q8_0_rows_impl<8, true>(n, w, a + r, dy + r, s + r);

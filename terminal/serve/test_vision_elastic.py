@@ -323,10 +323,13 @@ class OnDemandByDefault(unittest.TestCase):
             "vision": {"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True, "max_tokens": 1024}}
 
     def setUp(self):
-        # these tests describe a PC (x86); the Spark class (Linux on Arm) has its own tests below, so a test run on a Spark does not change them
-        p = mock.patch("platform.machine", return_value="x86_64")
-        p.start()
-        self.addCleanup(p.stop)
+        # these tests describe a PC (x86 Linux/Windows); Spark and macOS have their own tests below
+        p_mach = mock.patch("platform.machine", return_value="x86_64")
+        p_plat = mock.patch.object(sys, "platform", "linux")
+        p_mach.start()
+        p_plat.start()
+        self.addCleanup(p_plat.stop)
+        self.addCleanup(p_mach.stop)
 
     def cfg(self, **over):
         import copy
@@ -363,12 +366,18 @@ class OnDemandByDefault(unittest.TestCase):
 
     def test_other_hosts_keep_the_on_demand_default(self):
         import sys
-        from serve.server import vision_on_demand_by_default as f
+        import serve.server as S
+        f = S.vision_on_demand_by_default
         for system, machine in (("linux", "x86_64"), ("linux", "AMD64"), ("win32", "AMD64"), ("win32", "ARM64")):    # a PC, and Windows on Arm (not this rule)
             with self.subTest(system=system, machine=machine), mock.patch("platform.machine", return_value=machine), mock.patch.object(sys, "platform", system):
                 self.assertTrue(f(self.cfg()))
         with mock.patch("platform.machine", return_value="arm64"), mock.patch.object(sys, "platform", "darwin"):
-            self.assertFalse(f(self.cfg()))                                                # a Mac was never on demand
+            with mock.patch.object(S, "_darwin_total_ram_bytes", return_value=32 * (1 << 30)):
+                self.assertFalse(f(self.cfg()))                                            # > 24 GiB Mac stays resident
+            with mock.patch.object(S, "_darwin_total_ram_bytes", return_value=None):
+                self.assertFalse(f(self.cfg()))                                            # unknown RAM stays resident
+            with mock.patch.object(S, "_darwin_total_ram_bytes", return_value=16 * (1 << 30)):
+                self.assertTrue(f(self.cfg()))                                             # <= 24 GiB Mac defaults on demand
 
     def test_the_spark_class_does_not_change_the_amd_rule(self):
         import sys
@@ -652,24 +661,155 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
         ids, thinking, max_new = svc.prepare([{"role": "user", "content": prompt}], None, {}, max_new=8)
         return list(svc.run(ids, thinking, None, max_new, {}, cancel or threading.Event()))
 
-    def test_darwin_elastic_ask_mib_defaults_to_1024_and_keeps_default_toggle_off(self):
-        from serve.server import vision_on_demand_by_default
+    def test_darwin_elastic_ask_mib_and_small_ram_auto_on_defaults(self):
+        import serve.server as S
 
         base = {"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True}
+        mac_cfg = {
+            "exe": "/e/strata-poly",
+            "backend": "metal",
+            "args": ["--max-context", "262144", "--vision", "--batch", "2"],
+            "vision": {"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True, "max_tokens": 1024},
+        }
         with mock.patch.object(sys, "platform", "darwin"):
             self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
             self.assertEqual(Vision(base, lazy=True).elastic_mib, 1024)
+            self.assertFalse(Vision(base, lazy=True).elastic_release_after_encode)
+            self.assertTrue(Vision({**base, "elastic_release_after_encode": True}, lazy=True).elastic_release_after_encode)
+            for non_true in ("false", "true", 1, 0, None):
+                self.assertFalse(Vision({**base, "elastic_release_after_encode": non_true}, lazy=True).elastic_release_after_encode)
             self.assertEqual(Vision({**base, "elastic_mib": 2500}, lazy=True).elastic_mib, 2500)
             self.assertEqual(Vision({**base, "elastic_mib": 768}, lazy=True).elastic_mib, 768)
-            # Default toggle must remain disabled on darwin/metal until hardware validation finishes.
-            mac_cfg = {
-                "exe": "/e/strata-poly",
-                "backend": "metal",
-                "args": ["--max-context", "8192", "--vision", "--batch", "2"],
-                "vision": {"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True, "max_tokens": 1024},
-            }
-            self.assertFalse(vision_on_demand_by_default(mac_cfg))
-            self.assertFalse(vision_on_demand_by_default({**mac_cfg, "args": ["--max-context", "8192", "--vision"]}))
+
+            # 25..32 GiB Macs and unknown RAM keep elastic, release, and fast_warmup OFF.
+            for ram_bytes in (25 * (1 << 30), 32 * (1 << 30), None):
+                with self.subTest(ram_bytes=ram_bytes), mock.patch.object(S, "_darwin_total_ram_bytes", return_value=ram_bytes):
+                    self.assertFalse(S.vision_on_demand_by_default(mac_cfg))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "args": ["--max-context", "8192", "--vision"]}))
+                    untouched = S.apply_vision_defaults({**mac_cfg, "vision": dict(mac_cfg["vision"])})
+                    self.assertNotIn("elastic", untouched["vision"])
+                    self.assertNotIn("elastic_release_after_encode", untouched["vision"])
+                    self.assertNotIn("fast_warmup", untouched["vision"])
+
+            # >= 64 GiB Macs stay non-elastic (elastic & elastic_release_after_encode absent)
+            # while auto-enabling fast_warmup=True for Metal GPU strata-vision, honoring explicit overrides.
+            for ram_bytes in (64 * (1 << 30), 128 * (1 << 30), 256 * (1 << 30)):
+                with self.subTest(ram_bytes=ram_bytes), mock.patch.object(S, "_darwin_total_ram_bytes", return_value=ram_bytes):
+                    self.assertFalse(S.vision_on_demand_by_default(mac_cfg))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "args": ["--max-context", "8192", "--vision"]}))
+
+                    orig_vis = dict(mac_cfg["vision"])
+                    applied_hi = S.apply_vision_defaults({**mac_cfg, "vision": orig_vis})
+                    self.assertNotIn("fast_warmup", orig_vis)  # original dict is copied, not mutated in place
+                    self.assertNotIn("elastic", applied_hi["vision"])
+                    self.assertNotIn("elastic_release_after_encode", applied_hi["vision"])
+                    self.assertIs(applied_hi["vision"]["fast_warmup"], True)
+
+                    applied_none_be = S.apply_vision_defaults({**mac_cfg, "backend": None, "vision": dict(mac_cfg["vision"])})
+                    self.assertNotIn("elastic", applied_none_be["vision"])
+                    self.assertNotIn("elastic_release_after_encode", applied_none_be["vision"])
+                    self.assertIs(applied_none_be["vision"]["fast_warmup"], True)
+
+                    applied_comp = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "exe": "component:engine/strata-vision"},
+                    })
+                    self.assertIs(applied_comp["vision"]["fast_warmup"], True)
+
+                    opt_out_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": False},
+                    })
+                    self.assertNotIn("elastic", opt_out_fw["vision"])
+                    self.assertIs(opt_out_fw["vision"]["fast_warmup"], False)
+
+                    opt_none_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": None},
+                    })
+                    self.assertNotIn("elastic", opt_none_fw["vision"])
+                    self.assertIsNone(opt_none_fw["vision"]["fast_warmup"])
+
+                    cpu_reader = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "gpu": False},
+                    })
+                    self.assertNotIn("fast_warmup", cpu_reader["vision"])
+
+                    cuda_be = S.apply_vision_defaults({
+                        **mac_cfg, "backend": "cuda", "vision": dict(mac_cfg["vision"]),
+                    })
+                    self.assertNotIn("fast_warmup", cuda_be["vision"])
+
+                    hip_be = S.apply_vision_defaults({
+                        **mac_cfg, "backend": "hip", "vision": dict(mac_cfg["vision"]),
+                    })
+                    self.assertNotIn("fast_warmup", hip_be["vision"])
+
+                    pinned_dev = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "cuda_device": 0},
+                    })
+                    self.assertNotIn("fast_warmup", pinned_dev["vision"])
+
+                    non_sv_exe = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "exe": "/e/strata-vision-hip"},
+                    })
+                    self.assertNotIn("fast_warmup", non_sv_exe["vision"])
+
+            # <= 24 GiB Macs (16 GiB, 24 GiB) auto-enable elastic + immediate post-encode release,
+            # including with --batch 2 and --kv-grow, without injecting vram_elastic or --vram-reserve-mib.
+            for ram_bytes in (16 * (1 << 30), 24 * (1 << 30)):
+                with self.subTest(ram_bytes=ram_bytes), mock.patch.object(S, "_darwin_total_ram_bytes", return_value=ram_bytes):
+                    self.assertTrue(S.vision_on_demand_by_default(mac_cfg))
+                    self.assertTrue(S.vision_on_demand_by_default({**mac_cfg, "backend": None}))
+                    self.assertTrue(S.vision_on_demand_by_default({**mac_cfg, "args": ["--max-context", "262144", "--kv-grow"]}))
+                    self.assertTrue(S.vision_on_demand_by_default({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "exe": "component:engine/strata-vision"},
+                    }))
+
+                    applied = S.apply_vision_defaults({**mac_cfg, "args": list(mac_cfg["args"]), "vision": dict(mac_cfg["vision"])})
+                    self.assertIs(applied["vision"]["elastic"], True)
+                    self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+                    self.assertIs(applied["vision"]["fast_warmup"], True)
+                    self.assertNotIn("vram_elastic", applied)
+                    self.assertEqual(applied["args"], mac_cfg["args"])
+
+                    # Explicit overrides are honored 100%.
+                    opt_out_elastic = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "elastic": False},
+                    })
+                    self.assertIs(opt_out_elastic["vision"]["elastic"], False)
+                    self.assertNotIn("elastic_release_after_encode", opt_out_elastic["vision"])
+                    self.assertNotIn("fast_warmup", opt_out_elastic["vision"])
+
+                    explicit_elastic = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "elastic": True},
+                    })
+                    self.assertIs(explicit_elastic["vision"]["elastic"], True)
+                    self.assertNotIn("elastic_release_after_encode", explicit_elastic["vision"])
+                    self.assertNotIn("fast_warmup", explicit_elastic["vision"])
+
+                    opt_out_release = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "elastic_release_after_encode": False},
+                    })
+                    self.assertIs(opt_out_release["vision"]["elastic"], True)
+                    self.assertIs(opt_out_release["vision"]["elastic_release_after_encode"], False)
+                    self.assertIs(opt_out_release["vision"]["fast_warmup"], True)
+
+                    opt_out_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": False},
+                    })
+                    self.assertIs(opt_out_fw["vision"]["elastic"], True)
+                    self.assertIs(opt_out_fw["vision"]["fast_warmup"], False)
+
+                    opt_none_fw = S.apply_vision_defaults({
+                        **mac_cfg, "vision": {**mac_cfg["vision"], "fast_warmup": None},
+                    })
+                    self.assertIs(opt_none_fw["vision"]["elastic"], True)
+                    self.assertIsNone(opt_none_fw["vision"]["fast_warmup"])
+
+                    # Non-metal backends, cuda_device, CPU reader, and non-strata-vision exe stay False.
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "backend": "cuda"}))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "backend": "hip"}))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "vision": {**mac_cfg["vision"], "cuda_device": 0}}))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "vision": {**mac_cfg["vision"], "gpu": False}}))
+                    self.assertFalse(S.vision_on_demand_by_default({**mac_cfg, "vision": {**mac_cfg["vision"], "exe": "/e/strata-vision-hip"}}))
 
         for plat in ("linux", "win32"):
             with self.subTest(platform=plat), mock.patch.object(sys, "platform", plat):
@@ -1113,6 +1253,1882 @@ class BatchVisionQuiesceAndDarwinSizing(unittest.TestCase):
         self.assertEqual(svc.status["queued"], 0)
         self.assertEqual(svc.live_reqs, {})
         self.assertFalse(svc._vision_quiescing)
+
+
+class ElasticReleaseAfterEncode(unittest.TestCase):
+    """Immediate post-encode release (elastic_release_after_encode=True): unloads the encoder and restores VRAM
+    before prepare() returns (before 256K prompt prefill), keeps cache hits fast, cleans up on encode/start
+    errors, and respects --batch quiesce."""
+
+    def _make_recording(self, *, release_after_encode=True):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        trace: list = []
+
+        orig_vram = eng.vram
+
+        def traced_vram(reserve_mib, timeout=120.0, device=None):
+            trace.append(("vram", reserve_mib))
+            return orig_vram(reserve_mib, timeout=timeout, device=device)
+
+        eng.vram = traced_vram
+
+        class CachingTraceVision(ElasticVision):
+            def __init__(self, work_dir):
+                super().__init__(work_dir, elastic=True)
+                self.elastic_release_after_encode = release_after_encode
+                self.cache: dict[str, tuple[Path, int]] = {}
+                self.fail_encode: Exception | None = None
+
+            def all_cached(self, sources):
+                return all(s in self.cache for s in sources)
+
+            def encode_cached_all(self, sources, cancel=None):
+                if all(s in self.cache for s in sources):
+                    return [self.cache[s] for s in sources]
+                return None
+
+            def restart(self):
+                trace.append(("restart",))
+                super().restart()
+
+            def unload(self):
+                trace.append(("unload",))
+                super().unload()
+
+            def encode(self, source):
+                trace.append(("encode", source))
+                if self.fail_encode is not None:
+                    raise self.fail_encode
+                res = super().encode(source)
+                self.cache[source] = res
+                return res
+
+        vis = CachingTraceVision(d)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        self.addCleanup(svc.drop_embeddings)
+        return svc, eng, vis, trace
+
+    def test_prepare_unloads_and_restores_vram_before_returning_and_skips_on_cache_hit(self):
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+
+        # First prepare(): vram(2048) -> restart -> encode -> unload -> vram(0), all before prepare() returns.
+        ids, _, _ = svc.prepare([{"role": "user", "content": [{"type": "text", "text": "describe"}, IMAGE]}], None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace, [("vram", 2048), ("restart",), ("encode", "x.png"), ("unload",), ("vram", 0)])
+
+        # Second prepare() with the same cached image: never starts encoder or touches VRAM.
+        ids2, _, _ = svc.prepare([{"role": "user", "content": [{"type": "text", "text": "follow up"}, IMAGE]}], None, {})
+        self.assertGreater(len(ids2), 0)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(len(trace), 5)
+
+    def test_encode_error_and_start_error_still_release_encoder_and_vram(self):
+        # Case 1: encode() raises -> unload() + vram(0) still run, original ValueError propagates.
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        vis.fail_encode = ValueError("corrupt image")
+        with self.assertRaisesRegex(ValueError, "corrupt image"):
+            svc.prepare([{"role": "user", "content": [{"type": "text", "text": "bad"}, IMAGE]}], None, {})
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace, [("vram", 2048), ("restart",), ("encode", "x.png"), ("unload",), ("vram", 0)])
+
+        # Case 2: restart() fails after vram(2048) -> EngineDied propagates AND vram(0) still restores.
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        vis2.restart = mock.Mock(side_effect=RuntimeError("out of memory"))
+        with self.assertRaises(EngineDied):
+            svc2.prepare([{"role": "user", "content": [{"type": "text", "text": "oom"}, IMAGE]}], None, {})
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(eng2.calls, [2048, 0])
+
+        # Case 3: tool image path releases encoder and VRAM after encoding too.
+        svc3, eng3, vis3, _ = self._make_recording(release_after_encode=True)
+        msgs = [{"role": "user", "content": "check"}, {"role": "tool", "tool_call_id": "t1", "content": [IMAGE]}]
+        svc3._note_unreadable_tool_images(msgs)
+        self.assertFalse(vis3.up)
+        self.assertFalse(svc3.vision_held)
+        self.assertEqual(vis3.starts, 1)
+        self.assertEqual(vis3.unloads, 1)
+        self.assertEqual(eng3.calls, [2048, 0])
+
+        # Case 4: transient VRAM restore failure during release leaves vision_held=True for immediate
+        # non-forced _vision_idle_down() retry (even with fresh last_image_at and subsequent cached turns),
+        # while still returning "busy" if self.fifo is held by an active turn.
+        svc4, eng4, vis4, _ = self._make_recording(release_after_encode=True)
+        orig_vram4 = eng4.vram
+        vram_attempt = {"n": 0}
+
+        def flaky_vram(reserve_mib, timeout=120.0, device=None):
+            vram_attempt["n"] += 1
+            if vram_attempt["n"] == 2:
+                raise ValueError("transient restore failure")
+            return orig_vram4(reserve_mib, timeout=timeout, device=device)
+
+        eng4.vram = flaky_vram
+        ids4, _, _ = svc4.prepare([{"role": "user", "content": [{"type": "text", "text": "flaky"}, IMAGE]}], None, {})
+        self.assertGreater(len(ids4), 0)
+        self.assertFalse(vis4.up)
+        self.assertTrue(svc4.vision_held)
+        # Subsequent cached image refreshes last_image_at; non-forced retry must NOT be starved.
+        svc4.prepare([{"role": "user", "content": [{"type": "text", "text": "cached"}, IMAGE]}], None, {})
+        with svc4.fifo:
+            self.assertEqual(svc4._vision_idle_down(), "busy")
+        self.assertEqual(svc4._vision_idle_down(), "down")
+        self.assertFalse(svc4.vision_held)
+        self.assertEqual(eng4.calls, [2048, 0])
+
+    def test_unload_failure_does_not_restore_vram_or_log_released_or_mask_error(self):
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        vis.fail_encode = ValueError("corrupt image")
+        vis.unload = mock.Mock(side_effect=RuntimeError("kill failed"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaisesRegex(ValueError, "corrupt image"):
+            svc.prepare([{"role": "user", "content": [{"type": "text", "text": "bad"}, IMAGE]}], None, {})
+        self.assertTrue(vis.up)
+        self.assertTrue(svc.vision_held)
+        self.assertEqual(eng.calls, [2048])
+        self.assertIn("failed to unload", out.getvalue())
+        self.assertNotIn("released the image encoder after encoding", out.getvalue())
+
+    def test_cancel_mid_encode_all_still_releases_encoder_and_vram(self):
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+
+        def canceled_encode_all(sources, cancel=None):
+            trace.append(("encode_all", list(sources)))
+            raise ClientGone()
+
+        vis.encode_all = canceled_encode_all
+        with self.assertRaises(ClientGone):
+            svc.prepare([{"role": "user", "content": [{"type": "text", "text": "cancel"}, IMAGE]}], None, {})
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace, [("vram", 2048), ("restart",), ("encode_all", ["x.png"]), ("unload",), ("vram", 0)])
+
+    def test_encode_timeout_with_dead_alive_still_calls_unload_to_reap_and_reset(self):
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        vis.proc = None
+        vis._in_shm = None
+        vis.on_cpu = False
+
+        orig_unload = vis.unload
+
+        def reap_unload():
+            vis.proc = None
+            vis._in_shm = None
+            vis.on_cpu = False
+            orig_unload()
+
+        vis.unload = reap_unload
+
+        def timeout_encode(source):
+            trace.append(("encode", source))
+            # Mimic Vision.encode() timeout: stopped=True (alive() == False), but proc/_in_shm/on_cpu still need cleanup.
+            vis.up = False
+            vis.proc = mock.Mock()
+            vis._in_shm = mock.Mock()
+            vis.on_cpu = True
+            raise ValueError("the image could not be read: timed out")
+
+        vis.encode = timeout_encode
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            svc.prepare([{"role": "user", "content": [{"type": "text", "text": "slow"}, IMAGE]}], None, {})
+        self.assertFalse(vis.up)
+        self.assertIsNone(vis.proc)
+        self.assertIsNone(vis._in_shm)
+        self.assertFalse(vis.on_cpu)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace, [("vram", 2048), ("restart",), ("encode", "x.png"), ("unload",), ("vram", 0)])
+
+    def test_cpu_only_release_after_encode_unloads_without_touching_vram(self):
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        vis.cpu_only = True
+        vis.on_cpu = True
+
+        ids, _, _ = svc.prepare([{"role": "user", "content": [{"type": "text", "text": "cpu pic"}, IMAGE]}], None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [])
+        self.assertEqual(trace, [("restart",), ("encode", "x.png"), ("unload",)])
+
+        # Second cached prepare(): neither starts nor unloads.
+        svc.prepare([{"role": "user", "content": [{"type": "text", "text": "cpu pic 2"}, IMAGE]}], None, {})
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [])
+
+    def test_concurrent_batch_quiesce_around_post_encode_release(self):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = BatchQuiesceEngine(tok, batch=2, reserve_mib=512, step_delay_s=0.01)
+        vis = TrackedElasticVision(d, eng, elastic_mib=1024, delay_s=0.01)
+        vis.elastic_release_after_encode = True
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        self.addCleanup(lambda: getattr(svc.embeddings, "path", None) and svc.embeddings.path.unlink(missing_ok=True))
+
+        errors: list[Exception] = []
+        after_prepare_state: dict = {}
+
+        def run_text(name: str):
+            try:
+                ids, thinking, max_new = svc.prepare([{"role": "user", "content": name}], None, {}, max_new=8)
+                list(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+            except Exception as e:
+                errors.append(e)
+
+        def run_image():
+            try:
+                time.sleep(0.015)
+                ids, thinking, max_new = svc.prepare(
+                    [{"role": "user", "content": [{"type": "text", "text": "pic"}, IMAGE]}], None, {}, max_new=8
+                )
+                after_prepare_state["alive"] = vis.alive()
+                after_prepare_state["vision_held"] = svc.vision_held
+                after_prepare_state["vram_calls"] = list(eng.calls)
+                list(svc.run(ids, thinking, None, max_new, {}, threading.Event()))
+            except Exception as e:
+                errors.append(e)
+
+        real_sleep = time.sleep
+        with mock.patch("serve.server.time.sleep", side_effect=lambda s: real_sleep(min(s, 0.01))):
+            threads = [
+                threading.Thread(target=run_text, args=("t1",)),
+                threading.Thread(target=run_text, args=("t2",)),
+                threading.Thread(target=run_image),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+                self.assertFalse(t.is_alive(), "concurrent batch + post-encode release deadlocked")
+
+        self.assertEqual(errors, [])
+        self.assertEqual(eng.overlaps, [])
+        self.assertEqual(eng.vram_errors, [])
+        self.assertIs(after_prepare_state.get("alive"), False)
+        self.assertIs(after_prepare_state.get("vision_held"), False)
+        self.assertEqual(after_prepare_state.get("vram_calls"), [512 + 1024, None])
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(svc._vision_quiescing)
+        self.assertEqual(svc.live_reqs, {})
+
+    def test_idle_down_cleans_up_dangling_proc_or_in_shm_when_not_alive_and_no_vram_held(self):
+        for field in ("proc", "_in_shm"):
+            for release_flag in (False, True):
+                with self.subTest(field=field, release_after_encode=release_flag):
+                    svc, eng, vis, _ = self._make_recording(release_after_encode=release_flag)
+                    vis.up = False
+                    vis.proc = None
+                    vis._in_shm = None
+                    # Keep on_cpu=True across unload() to verify mock ElasticVision still returns "nothing" on 2nd tick.
+                    vis.on_cpu = True
+                    svc.vision_held = False
+                    svc.last_image_at = time.time() if release_flag else 0.0
+                    setattr(vis, field, mock.Mock())
+
+                    orig_unload = vis.unload
+
+                    def cleanup_unload():
+                        vis.proc = None
+                        vis._in_shm = None
+                        orig_unload()
+
+                    vis.unload = cleanup_unload
+
+                    self.assertEqual(svc._vision_idle_down(), "down")
+                    self.assertEqual(vis.unloads, 1)
+                    self.assertIsNone(vis.proc)
+                    self.assertIsNone(vis._in_shm)
+                    self.assertEqual(eng.calls, [])
+                    self.assertEqual(svc._vision_idle_down(), "nothing")
+                    self.assertEqual(vis.unloads, 1)
+
+    def test_release_after_encode_clears_vision_held_when_engine_dies_during_vram_restore(self):
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        orig_vram = eng.vram
+        calls = {"n": 0}
+
+        def dying_vram(reserve_mib, timeout=120.0, device=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                eng.loaded = False
+                raise EngineDied("engine exited during VRAM restore")
+            return orig_vram(reserve_mib, timeout=timeout, device=device)
+
+        eng.vram = dying_vram
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ids, _, _ = svc.prepare([{"role": "user", "content": [{"type": "text", "text": "die"}, IMAGE]}], None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertFalse(vis.up)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(svc.vision_held)
+        self.assertIn("failed to restore engine VRAM after encoding", out.getvalue())
+
+    def test_multiple_uncached_tool_images_share_single_start_and_release_cycle(self):
+        # 3 valid uncached tool images -> 1 start, 3 encodes, 1 unload, 2 VRAM calls ([2048, 0]).
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        msgs = [
+            {"role": "user", "content": "inspect all three"},
+            {"role": "tool", "tool_call_id": "t1", "content": [
+                {"type": "image", "source": "a.png"},
+                {"type": "image", "source": "b.png"},
+            ]},
+            {"role": "tool", "tool_call_id": "t2", "content": [
+                {"type": "image", "source": "c.png"},
+            ]},
+        ]
+        svc._note_unreadable_tool_images(msgs)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(
+            trace,
+            [("vram", 2048), ("restart",), ("encode", "a.png"), ("encode", "b.png"), ("encode", "c.png"), ("unload",), ("vram", 0)],
+        )
+        self.assertEqual(msgs[1]["content"][0]["type"], "image")
+        self.assertEqual(msgs[1]["content"][1]["type"], "image")
+        self.assertEqual(msgs[2]["content"][0]["type"], "image")
+
+        # Mixed batch with one unreadable image in the middle still uses a single start/release cycle.
+        svc2, eng2, vis2, trace2 = self._make_recording(release_after_encode=True)
+        orig_encode2 = vis2.encode
+
+        def fail_second(source):
+            if source == "bad.png":
+                trace2.append(("encode", source))
+                raise ValueError("corrupt tool image")
+            return orig_encode2(source)
+
+        vis2.encode = fail_second
+        msgs2 = [
+            {"role": "user", "content": "check mixed"},
+            {"role": "tool", "tool_call_id": "t1", "content": [
+                {"type": "image", "source": "ok1.png"},
+                {"type": "image", "source": "bad.png"},
+                {"type": "image", "source": "ok2.png"},
+            ]},
+        ]
+        svc2._note_unreadable_tool_images(msgs2)
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(vis2.starts, 1)
+        self.assertEqual(vis2.unloads, 1)
+        self.assertEqual(eng2.calls, [2048, 0])
+        self.assertEqual(
+            trace2,
+            [("vram", 2048), ("restart",), ("encode", "ok1.png"), ("encode", "bad.png"), ("encode", "ok2.png"), ("unload",), ("vram", 0)],
+        )
+        self.assertEqual(msgs2[1]["content"][0]["type"], "image")
+        self.assertEqual(msgs2[1]["content"][1], {"type": "text", "text": "[image omitted: corrupt tool image]"})
+        self.assertEqual(msgs2[1]["content"][2]["type"], "image")
+
+    def test_release_after_encode_waits_for_old_proc_exit(self):
+        import subprocess
+
+        # Case A: old_proc.poll() is None after unload(), wait(timeout=2.0) reaps it -> vram(0) called.
+        class _ReapingProc:
+            def __init__(self):
+                self.rc = None
+                self.waits = []
+
+            def poll(self):
+                return self.rc
+
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                self.rc = 0
+                return 0
+
+        for was_alive in (True, False):
+            with self.subTest(case="reaped", was_alive=was_alive):
+                svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+                proc = _ReapingProc()
+                vis.up = was_alive
+                vis.proc = proc
+                svc.vision_held = True
+                orig_unload = vis.unload
+
+                def clear_proc_unload():
+                    vis.proc = None
+                    orig_unload()
+
+                vis.unload = clear_proc_unload
+                svc._vision_release_after_encode()
+                self.assertEqual(proc.waits, [2.0])
+                self.assertEqual(eng.calls, [0])
+                self.assertFalse(svc.vision_held)
+                self.assertIsNone(svc._vision_stuck_proc)
+
+        # Case B: wait(timeout=2.0) raises TimeoutExpired (or poll() stays None) -> vram NOT called,
+        # vision_held stays True, _vision_idle_down() returns "busy" until stuck proc exits.
+        class _StuckProc:
+            def __init__(self, raise_timeout):
+                self.raise_timeout = raise_timeout
+                self.rc = None
+                self.waits = []
+
+            def poll(self):
+                return self.rc
+
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                if self.raise_timeout:
+                    raise subprocess.TimeoutExpired(cmd="strata-vision", timeout=timeout)
+                return None
+
+        for raise_timeout in (True, False):
+            with self.subTest(case="stuck", raise_timeout=raise_timeout):
+                svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+                proc = _StuckProc(raise_timeout)
+                vis.up = True
+                vis.proc = proc
+                svc.vision_held = True
+                orig_unload = vis.unload
+
+                def clear_proc_unload():
+                    vis.proc = None
+                    orig_unload()
+
+                vis.unload = clear_proc_unload
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    svc._vision_release_after_encode()
+                self.assertEqual(proc.waits, [2.0])
+                self.assertEqual(eng.calls, [])
+                self.assertTrue(svc.vision_held)
+                self.assertIs(svc._vision_stuck_proc, proc)
+                self.assertIn("deferring VRAM restore", out.getvalue())
+                self.assertNotIn("released the image encoder after encoding", out.getvalue())
+
+                # Subsequent _vision_idle_down() must NOT bypass deferral while stuck proc is still alive.
+                self.assertEqual(svc._vision_idle_down(), "busy")
+                self.assertEqual(eng.calls, [])
+                self.assertTrue(svc.vision_held)
+                self.assertIs(svc._vision_stuck_proc, proc)
+
+                # Once the stuck proc exits, _vision_idle_down() clears it and restores VRAM.
+                proc.rc = 0
+                self.assertEqual(svc._vision_idle_down(), "down")
+                self.assertEqual(eng.calls, [0])
+                self.assertFalse(svc.vision_held)
+                self.assertIsNone(svc._vision_stuck_proc)
+
+        # Case C: old_proc is None or fake without poll() -> existing immediate restore preserved.
+        class _NoPollProc:
+            pass
+
+        for proc_val in (None, _NoPollProc()):
+            with self.subTest(case="compat", proc=type(proc_val).__name__):
+                svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+                vis.up = True
+                vis.proc = proc_val
+                svc.vision_held = True
+                svc._vision_release_after_encode()
+                self.assertEqual(eng.calls, [0])
+                self.assertFalse(svc.vision_held)
+
+    def test_restore_vision_vram_gates_protocol_token_on_info_capability(self):
+        # Without INFO vram_vision_return, calls engine.vram(reserve) with no vision_return kwarg.
+        svc, eng, _, _ = self._make_recording(release_after_encode=True)
+        seen = []
+
+        def legacy_vram(reserve_mib, timeout=120.0, device=None):
+            seen.append((reserve_mib, None))
+            return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000}
+
+        eng.vram = legacy_vram
+        eng.info = {"vram_elastic": 1}
+        svc._restore_vision_vram()
+        self.assertEqual(seen, [(0, None)])
+
+        # With INFO vram_vision_return=1, passes vision_return=True.
+        seen.clear()
+
+        def modern_vram(reserve_mib, timeout=120.0, device=None, vision_return=False):
+            seen.append((reserve_mib, vision_return))
+            return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000}
+
+        eng.vram = modern_vram
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 1}
+        svc._restore_vision_vram()
+        self.assertEqual(seen, [(0, True)])
+
+        # With INFO vram_vision_return=0, omits vision_return kwarg.
+        seen.clear()
+        eng.vram = legacy_vram
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 0}
+        svc._restore_vision_vram()
+        self.assertEqual(seen, [(0, None)])
+
+    def test_cpu_fallback_during_vision_up_omits_vision_return_unlike_clean_release(self):
+        # Elastic GPU encoder falls back to CPU during _vision_up(): CPU encoder is still live in unified memory,
+        # so restoring the reserve must NOT pass vision_return=True even when INFO advertises vram_vision_return=1.
+        v = Vision({"exe": "gpu-reader", "mmproj": "m", "model": "t", "gpu": True,
+                    "cpu_exe": "cpu-reader", "elastic": True}, lazy=True)
+        v.elastic_release_after_encode = True
+        started = []
+
+        def start_reader():
+            exe = v.spawn[0][0]
+            started.append(exe)
+            if exe.endswith("gpu-reader"):
+                raise RuntimeError("cudaMalloc failed: out of memory")
+            v.proc = mock.Mock()
+            v.proc.poll.return_value = None
+            v.stopped = False
+
+        v._start_reader = start_reader
+        v.close = lambda: None
+
+        tok = ByteTokenizer()
+        eng = VramEngine(tok, elastic=True)
+        eng.loaded = True
+        eng.info = {"vram_elastic": 1, "vram_vision_return": 1}
+        seen = []
+
+        def recording_vram(reserve_mib, timeout=120.0, device=None, **kwargs):
+            seen.append((reserve_mib, kwargs.get("vision_return", False), "vision_return" in kwargs))
+            return {"expert_cache_mib": 6000, "expert_cache_full_mib": 6000, "vram_free_mib": 4096}
+
+        eng.vram = recording_vram
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+        svc.free_vram_mib = lambda: None
+
+        svc._vision_up()
+        self.assertEqual([x.split("-")[0] for x in started], ["gpu", "cpu"])
+        self.assertTrue(v.on_cpu)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(seen, [(v.elastic_mib, False, False), (0, False, False)])
+
+        # Contrast: a clean post-encode release after the encoder exits DOES pass vision_return=True.
+        seen.clear()
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        eng2.info = {"vram_elastic": 1, "vram_vision_return": 1}
+        eng2.vram = recording_vram
+        vis2.up = True
+        svc2.vision_held = True
+        svc2._vision_release_after_encode()
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(seen, [(0, True, True)])
+
+    def test_start_gpu_reader_retries_once_without_fast_warmup_on_unknown_arg(self):
+        v = Vision({"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True,
+                    "elastic": True, "fast_warmup": True}, lazy=True)
+        v.spawn = (["/e/strata-vision", "--fast-warmup", "--mmproj", "m"], None, None)
+        v.gpu_spawn = v.spawn
+        attempts = []
+
+        def fake_start_reader():
+            attempts.append(list(v.spawn[0]))
+            if "--fast-warmup" in v.spawn[0]:
+                raise RuntimeError("unknown argument --fast-warmup")
+            return "ready"
+
+        v._start_reader = fake_start_reader
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = v._start_gpu_reader()
+        self.assertEqual(res, "ready")
+        self.assertEqual(attempts, [
+            ["/e/strata-vision", "--fast-warmup", "--mmproj", "m"],
+            ["/e/strata-vision", "--mmproj", "m"],
+        ])
+        self.assertNotIn("--fast-warmup", v.spawn[0])
+        self.assertNotIn("--fast-warmup", v.gpu_spawn[0])
+        self.assertFalse(v.on_cpu)
+        self.assertIn("retrying GPU start without it", out.getvalue())
+
+        # Second unknown error (without --fast-warmup) is not retried endlessly.
+        v2 = Vision({"exe": "/e/strata-vision", "mmproj": "m", "model": "t", "gpu": True,
+                     "elastic": True, "fast_warmup": True}, lazy=True)
+        v2.spawn = (["/e/strata-vision", "--fast-warmup", "--mmproj", "m"], None, None)
+        v2.gpu_spawn = v2.spawn
+        v2_attempts = []
+
+        def always_fail():
+            v2_attempts.append(list(v2.spawn[0]))
+            raise RuntimeError("unknown argument --fast-warmup")
+
+        v2._start_reader = always_fail
+        with self.assertRaisesRegex(RuntimeError, "unknown argument --fast-warmup"):
+            v2._start_gpu_reader()
+        self.assertEqual(len(v2_attempts), 2)
+
+    def test_idle_down_logs_deferred_post_encode_release_on_retry(self):
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        vis.up = True
+        svc.vision_held = True
+        svc.last_image_at = time.time()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(svc._vision_idle_down(), "down")
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [0])
+        self.assertIn("the image encoder stopped after deferred post-encode release", out.getvalue())
+        self.assertNotIn("without a picture", out.getvalue())
+
+    def test_darwin_elastic_ask_mib_size_aware_and_reader_args_fast_warmup(self):
+        base = {"exe": "e", "mmproj": "m", "model": "t", "gpu": True, "elastic": True}
+        with mock.patch.object(sys, "platform", "darwin"):
+            # Missing/dummy path keeps 1024 MiB default
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            # Small Q8_0 projectors (<= 700 MiB) stay at 1024 MiB floor at 1024 tokens
+            with mock.patch("serve.server.os.path.getsize", return_value=500 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            with mock.patch("serve.server.os.path.getsize", return_value=700 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            # 902.8 MB BF16 Qwen4 mmproj -> 1216 MiB at 1024 tokens, 1344 MiB at 2048 tokens, 3136 at 0 (16384)
+            with mock.patch("serve.server.os.path.getsize", return_value=902822048):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1216)
+                self.assertEqual(Vision.elastic_ask_mib(base, 2048), 1344)
+                self.assertEqual(Vision.elastic_ask_mib(base, 0), 3136)
+                # Explicit elastic_mib override is always preserved
+                self.assertEqual(Vision.elastic_ask_mib({**base, "elastic_mib": 2500}, 2048), 2500)
+                self.assertEqual(Vision.elastic_ask_mib({**base, "elastic_mib": 768}, 1024), 768)
+
+        # Opt-in fast_warmup in Vision.reader_args(cfg): emitted ONLY when gpu is truthy and fast_warmup is True
+        self.assertNotIn("--fast-warmup", Vision.reader_args(base))
+        for non_true in (False, None, "true", 1, 0):
+            self.assertNotIn("--fast-warmup", Vision.reader_args({**base, "fast_warmup": non_true}))
+        self.assertIn("--fast-warmup", Vision.reader_args({**base, "fast_warmup": True}))
+        # CPU mode (gpu=False) and GPU->CPU fallback never emit --fast-warmup
+        self.assertNotIn("--fast-warmup", Vision.reader_args({**base, "gpu": False, "fast_warmup": True}))
+        with mock.patch.object(Vision, "work_dir", return_value=Path(tempfile.gettempdir())):
+            v_fw = Vision({**base, "exe": "/engine/strata-vision", "fast_warmup": True}, lazy=True)
+        self.assertIn("--fast-warmup", v_fw.spawn[0])
+        self.assertIsNotNone(v_fw.fallback)
+        self.assertNotIn("--fast-warmup", v_fw.fallback[0])
+
+    def test_mixed_tool_and_user_images_share_single_start_and_release_cycle(self):
+        # 1) Mixed uncached tool image + uncached user image -> encoder starts ONCE, encodes both, unloads & restores ONCE
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool.png"}]},
+        ]
+        ids, _, _ = svc.prepare(msgs, None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace[0:2], [("vram", 2048), ("restart",)])
+        self.assertEqual(trace[-2:], [("unload",), ("vram", 0)])
+        self.assertEqual(trace.count(("restart",)), 1)
+        self.assertEqual(trace.count(("unload",)), 1)
+
+        # 2) Mixed uncached tool image + already-cached user image -> does NOT defer release;
+        #    releases immediately inside _note_unreadable_tool_images and keeps _vision_deferred_depth == 0.
+        svc2, eng2, vis2, trace2 = self._make_recording(release_after_encode=True)
+        vis2.cache["user_cached.png"] = (vis2.rows, 3)
+        mid2: dict = {}
+        orig_ep2 = svc2.encode_prompt
+
+        def spy_ep2(*a, **kw):
+            mid2["depth"] = svc2._vision_deferred_depth
+            mid2["alive"] = vis2.alive()
+            mid2["unloads"] = vis2.unloads
+            return orig_ep2(*a, **kw)
+
+        svc2.encode_prompt = spy_ep2
+        msgs2 = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user_cached.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_new.png"}]},
+        ]
+        ids2, _, _ = svc2.prepare(msgs2, None, {})
+        self.assertGreater(len(ids2), 0)
+        self.assertEqual(mid2, {"depth": 0, "alive": False, "unloads": 1})
+        self.assertEqual(vis2.starts, 1)
+        self.assertEqual(vis2.unloads, 1)
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(eng2.calls, [2048, 0])
+        self.assertEqual(trace2, [("vram", 2048), ("restart",), ("encode", "tool_new.png"), ("unload",), ("vram", 0)])
+
+        # 2a) Mixed uncached tool image + has_meta()-cached historical user image (probe_prefix=True) ->
+        #     does NOT defer release across prepare(); releases immediately and keeps _vision_deferred_depth == 0.
+        svc2a, eng2a, vis2a, trace2a = self._make_recording(release_after_encode=True)
+        eng2a.info["probe_prefix"] = True
+        eng2a.probe_prefix = lambda ids, pad, meta, cancel=None: len(ids)
+        vis2a.prepare_keys = lambda imgs, cancel=None: [(src, f"k32:{src}", f"k16:{src}") for src in imgs]
+        vis2a.lookup_meta_entry = lambda k32, k16: (3, 1, 3)
+        vis2a.lookup_emb_cached = lambda k32, held_shm=None, held_temps=None: (
+            vis2a.cache[k32[4:]] if k32[4:] in vis2a.cache else None
+        )
+        vis2a.has_meta = lambda src: src == "user_hist.png"
+        mid2a: dict = {}
+        orig_ep2a = svc2a.encode_prompt
+
+        def spy_ep2a(*a, **kw):
+            mid2a["depth"] = svc2a._vision_deferred_depth
+            mid2a["alive"] = vis2a.alive()
+            mid2a["unloads"] = vis2a.unloads
+            return orig_ep2a(*a, **kw)
+
+        svc2a.encode_prompt = spy_ep2a
+        msgs2a = [
+            {"role": "user", "content": [{"type": "text", "text": "hist"}, {"type": "image", "source": "user_hist.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_new_a.png"}]},
+        ]
+        ids2a, _, _ = svc2a.prepare(msgs2a, None, {})
+        self.assertGreater(len(ids2a), 0)
+        self.assertEqual(mid2a, {"depth": 0, "alive": False, "unloads": 1})
+        self.assertEqual(vis2a.starts, 1)
+        self.assertEqual(vis2a.unloads, 1)
+        self.assertFalse(vis2a.up)
+        self.assertFalse(svc2a.vision_held)
+        self.assertEqual(eng2a.calls, [2048, 0])
+        self.assertEqual(trace2a, [("vram", 2048), ("restart",), ("encode", "tool_new_a.png"), ("unload",), ("vram", 0)])
+
+        # 2b) Mixed uncached tool image + KV-skipped user image (probe_prefix meta flow, no has_meta pre-check) ->
+        #     defers release during tool image, then releases cleanly in prepare()'s finally!
+        svc2b, eng2b, vis2b, trace2b = self._make_recording(release_after_encode=True)
+        eng2b.info["probe_prefix"] = True
+        eng2b.probe_prefix = lambda ids, pad, meta, cancel=None: len(ids)
+
+        def _prep_keys(imgs, cancel=None):
+            return [(src, f"k32:{src}", f"k16:{src}") for src in imgs]
+
+        vis2b.prepare_keys = _prep_keys
+        vis2b.lookup_meta_entry = lambda k32, k16: (3, 1, 3)
+        vis2b.lookup_emb_cached = lambda k32, held_shm=None, held_temps=None: (
+            vis2b.cache[k32[4:]] if k32[4:] in vis2b.cache else None
+        )
+        msgs2b = [
+            {"role": "user", "content": [{"type": "text", "text": "old"}, {"type": "image", "source": "user_kv.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_fresh.png"}]},
+        ]
+        ids2b, _, _ = svc2b.prepare(msgs2b, None, {})
+        self.assertGreater(len(ids2b), 0)
+        self.assertEqual(vis2b.starts, 1)
+        self.assertEqual(vis2b.unloads, 1)
+        self.assertFalse(vis2b.up)
+        self.assertFalse(svc2b.vision_held)
+        self.assertEqual(eng2b.calls, [2048, 0])
+        self.assertEqual(trace2b, [("vram", 2048), ("restart",), ("encode", "tool_fresh.png"), ("unload",), ("vram", 0)])
+
+        # 3a) Mixed uncached tool image + failing user image during encode (ValueError) -> STILL releases
+        svc3, eng3, vis3, trace3 = self._make_recording(release_after_encode=True)
+        orig_enc3 = vis3.encode
+
+        def fail_user(source):
+            if source == "user_bad.png":
+                trace3.append(("encode", source))
+                raise ValueError("corrupt user image")
+            return orig_enc3(source)
+
+        vis3.encode = fail_user
+        msgs3 = [
+            {"role": "user", "content": [{"type": "text", "text": "bad"}, {"type": "image", "source": "user_bad.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_ok.png"}]},
+        ]
+        with self.assertRaisesRegex(ValueError, "corrupt user image"):
+            svc3.prepare(msgs3, None, {})
+        self.assertEqual(vis3.starts, 1)
+        self.assertEqual(vis3.unloads, 1)
+        self.assertFalse(vis3.up)
+        self.assertFalse(svc3.vision_held)
+        self.assertEqual(eng3.calls, [2048, 0])
+
+        # 3b) Mixed uncached tool image + failing user image BEFORE encode (ClientGone on cancel) -> STILL releases
+        svc3b, eng3b, vis3b, _ = self._make_recording(release_after_encode=True)
+        cancel = threading.Event()
+        orig_enc3b = vis3b.encode
+
+        def encode_then_cancel(source):
+            res = orig_enc3b(source)
+            cancel.set()
+            return res
+
+        vis3b.encode = encode_then_cancel
+        msgs3b = [
+            {"role": "user", "content": [{"type": "text", "text": "cancel"}, {"type": "image", "source": "user_after.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_before.png"}]},
+        ]
+        with self.assertRaises(ClientGone):
+            svc3b.prepare(msgs3b, None, {}, cancel=cancel)
+        self.assertEqual(vis3b.starts, 1)
+        self.assertEqual(vis3b.unloads, 1)
+        self.assertFalse(vis3b.up)
+        self.assertFalse(svc3b.vision_held)
+        self.assertEqual(eng3b.calls, [2048, 0])
+
+        # 4) Direct call svc._note_unreadable_tool_images(messages) (default release_after=True) releases immediately
+        svc4, eng4, vis4, trace4 = self._make_recording(release_after_encode=True)
+        msgs4 = [
+            {"role": "user", "content": [{"type": "text", "text": "u"}, {"type": "image", "source": "user.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_direct.png"}]},
+        ]
+        svc4._note_unreadable_tool_images(msgs4)
+        self.assertEqual(vis4.starts, 1)
+        self.assertEqual(vis4.unloads, 1)
+        self.assertFalse(vis4.up)
+        self.assertFalse(svc4.vision_held)
+        self.assertEqual(eng4.calls, [2048, 0])
+        self.assertEqual(trace4, [("vram", 2048), ("restart",), ("encode", "tool_direct.png"), ("unload",), ("vram", 0)])
+
+    def test_deferred_release_blocks_idle_down_and_concurrent_release_until_prepare_finishes(self):
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        orig_encode_prompt = svc.encode_prompt
+        observed: dict = {}
+
+        def spy_encode_prompt(*args, **kwargs):
+            # Inside prepare() after _note_unreadable_tool_images(release_after=False):
+            # self.fifo is NOT held here, so _vision_idle_down(force=False) would race without _vision_deferred_depth.
+            observed["depth_mid"] = svc._vision_deferred_depth
+            observed["alive_mid"] = vis.alive()
+            observed["idle_mid"] = svc._vision_idle_down(force=False)
+            observed["alive_after_idle"] = vis.alive()
+            observed["unloads_after_idle"] = vis.unloads
+
+            # A concurrent non-deferring thread calling _vision_release_after_encode() must also leave encoder up.
+            other_done = threading.Event()
+
+            def other_release():
+                svc.embeddings.telemetry = {}
+                svc._vision_release_after_encode()
+                other_done.set()
+
+            t = threading.Thread(target=other_release)
+            t.start()
+            t.join(timeout=5.0)
+            self.assertTrue(other_done.is_set())
+            observed["alive_after_other_release"] = vis.alive()
+            observed["depth_after_other_release"] = svc._vision_deferred_depth
+            return orig_encode_prompt(*args, **kwargs)
+
+        svc.encode_prompt = spy_encode_prompt
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user_u.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_u.png"}]},
+        ]
+        ids, _, _ = svc.prepare(msgs, None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(observed["depth_mid"], 1)
+        self.assertTrue(observed["alive_mid"])
+        self.assertEqual(observed["idle_mid"], "busy")
+        self.assertTrue(observed["alive_after_idle"])
+        self.assertEqual(observed["unloads_after_idle"], 0)
+        self.assertTrue(observed["alive_after_other_release"])
+        self.assertEqual(observed["depth_after_other_release"], 1)
+
+        # Once prepare() completes, refcount is back to 0 and encoder/VRAM are released cleanly.
+        self.assertEqual(svc._vision_deferred_depth, 0)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(trace[0:2], [("vram", 2048), ("restart",)])
+        self.assertEqual(trace[-2:], [("unload",), ("vram", 0)])
+
+        # If deferred cleanup in prepare()'s finally fails before _vision_release_after_encode() runs,
+        # _vision_deferred_depth still drops to 0 so _vision_idle_down(force=False) can retry and recover.
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        svc2.offline = True
+        orig_quiesce = svc2._quiesce_batch
+
+        @contextlib.contextmanager
+        def fail_deferred_quiesce(cancel=None, timeout=None):
+            if svc2._vision_deferred_depth > 0:
+                raise ModelBusy("busy during deferred cleanup")
+            with orig_quiesce(cancel=cancel, timeout=timeout):
+                yield
+
+        svc2._quiesce_batch = fail_deferred_quiesce
+        msgs2 = [
+            {"role": "user", "content": [{"type": "text", "text": "url"}, {"type": "image", "source": "https://example.invalid/u.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_fresh2.png"}]},
+        ]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaisesRegex(ValueError, "offline mode"):
+            svc2.prepare(msgs2, None, {})
+        self.assertIn("deferred post-encode release skipped", out.getvalue())
+        self.assertEqual(svc2._vision_deferred_depth, 0)
+        self.assertTrue(vis2.up)
+        self.assertEqual(svc2._vision_idle_down(force=False), "down")
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(eng2.calls, [2048, 0])
+
+    def test_deferred_release_idempotent_on_double_trigger_and_concurrent_shared_stub(self):
+        from types import SimpleNamespace
+
+        # 1) Triggering deferred release twice inside the same prepare() must NOT double-increment
+        #    _vision_deferred_depth; depth stays 1 and drops cleanly to 0 on release.
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        observed: dict = {}
+        orig_encode_prompt = svc.encode_prompt
+
+        def spy_double_defer(*args, **kwargs):
+            observed["depth_after_first"] = svc._vision_deferred_depth
+            extra_tool_msgs = [
+                {"role": "tool", "tool_call_id": "t2", "content": [{"type": "image", "source": "tool_extra.png"}]},
+            ]
+            svc._note_unreadable_tool_images(extra_tool_msgs, release_after=False)
+            observed["depth_after_second"] = svc._vision_deferred_depth
+            return orig_encode_prompt(*args, **kwargs)
+
+        svc.encode_prompt = spy_double_defer
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "compare"}, {"type": "image", "source": "user_dup.png"}]},
+            {"role": "tool", "tool_call_id": "t1", "content": [{"type": "image", "source": "tool_dup.png"}]},
+        ]
+        ids, _, _ = svc.prepare(msgs, None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertEqual(observed["depth_after_first"], 1)
+        self.assertEqual(observed["depth_after_second"], 1)
+        self.assertEqual(svc._vision_deferred_depth, 0)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [2048, 0])
+
+        # 2a) Concurrent interleaved prepare() calls using a shared non-thread-local SimpleNamespace stub
+        #     for svc.embeddings must never leave _vision_deferred_depth stuck at 1 or double-decremented.
+        svc2, eng2, vis2, _ = self._make_recording(release_after_encode=True)
+        svc2.embeddings = SimpleNamespace()
+        barrier = threading.Barrier(2)
+        orig_ep2 = svc2.encode_prompt
+
+        def barrier_encode_prompt(*args, **kwargs):
+            barrier.wait(timeout=5.0)
+            return orig_ep2(*args, **kwargs)
+
+        svc2.encode_prompt = barrier_encode_prompt
+        errors: list[Exception] = []
+
+        def run_prepare(tag: str):
+            try:
+                m = [
+                    {"role": "user", "content": [{"type": "text", "text": tag}, {"type": "image", "source": f"u_{tag}.png"}]},
+                    {"role": "tool", "tool_call_id": tag, "content": [{"type": "image", "source": f"t_{tag}.png"}]},
+                ]
+                svc2.prepare(m, None, {})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_prepare, args=("a",))
+        t2 = threading.Thread(target=run_prepare, args=("b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(svc2._vision_deferred_depth, 0)
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+
+        # 2b) Two threads sharing the exact same telemetry dict via SimpleNamespace interleaving
+        #     deferred-release set and release must never double-increment or double-decrement.
+        svc3, _, vis3, _ = self._make_recording(release_after_encode=True)
+        shared_tel: dict = {}
+        svc3.embeddings = SimpleNamespace(telemetry=shared_tel)
+        depths: list[int] = []
+        b_set = threading.Barrier(2)
+        b_rel = threading.Barrier(2)
+
+        def worker(tag: str):
+            try:
+                b_set.wait(timeout=5.0)
+                svc3._note_unreadable_tool_images(
+                    [{"role": "tool", "tool_call_id": tag, "content": [{"type": "image", "source": f"sh_{tag}.png"}]}],
+                    release_after=False,
+                )
+                depths.append(svc3._vision_deferred_depth)
+                b_rel.wait(timeout=5.0)
+                with svc3._turn():
+                    svc3._vision_release_after_encode()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t3 = threading.Thread(target=worker, args=("x",))
+        t4 = threading.Thread(target=worker, args=("y",))
+        t3.start()
+        t4.start()
+        t3.join(timeout=10.0)
+        t4.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertTrue(all(d == 1 for d in depths), f"expected deferred depth 1, got {depths}")
+        self.assertEqual(svc3._vision_deferred_depth, 0)
+        self.assertFalse(shared_tel.get("deferred_release"))
+        self.assertFalse(vis3.up)
+        self.assertFalse(svc3.vision_held)
+
+
+class CudaVisionElasticOptions(unittest.TestCase):
+    """Opt-in CUDA elastic vision budget (STRATA_VISION_CUDA_ELASTIC_BUDGET=1) and fast VRAM handoff
+    (STRATA_VISION_CUDA_FAST_HANDOFF=1); default-OFF keeps all existing behavior byte-identical."""
+
+    BASE_CFG = {
+        "exe": "/e/strata-poly",
+        "backend": "cuda",
+        "gpu": 0,
+        "args": ["--max-context", "32768", "--vision", "--batch", "2"],
+        "vision": {
+            "exe": "/e/strata-vision",
+            "mmproj": "/m/mmproj-BF16.gguf",
+            "model": "t",
+            "gpu": True,
+            "max_tokens": 1024,
+        },
+    }
+
+    def setUp(self):
+        p_mach = mock.patch("platform.machine", return_value="x86_64")
+        p_plat = mock.patch.object(sys, "platform", "linux")
+        p_mach.start()
+        p_plat.start()
+        self.addCleanup(p_plat.stop)
+        self.addCleanup(p_mach.stop)
+
+    def _cfg(self, **over):
+        import copy
+        c = copy.deepcopy(self.BASE_CFG)
+        for k, v in over.items():
+            if k == "vision":
+                c["vision"].update(v)
+            else:
+                c[k] = v
+        return c
+
+    def _make_handoff_service(self, vram_return):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        orig_vram = eng.vram
+
+        def fake_vram(reserve_mib, timeout=120.0, device=None):
+            res = orig_vram(reserve_mib, timeout=timeout, device=device)
+            res.pop("vram_free_mib", None)
+            res.update(vram_return)
+            return res
+
+        eng.vram = fake_vram
+        vis = ElasticVision(d)
+        vis.elastic_mib = 1792
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        return svc, eng, vis
+
+    def test_default_off_leaves_sizing_on_demand_and_handoff_unchanged(self):
+        import os
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("STRATA_VISION_CUDA_ELASTIC_BUDGET", "STRATA_VISION_CUDA_FAST_HANDOFF", "STRATA_VIT_CUDA_FAST")}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch("os.path.getsize", return_value=586 * (1 << 20)), \
+                mock.patch.object(S, "_cuda_gpu_total_mib", return_value=24564):
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+            self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+
+            svc, _, _ = self._make_handoff_service({"vram_free_mib": 4096})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+    def test_cuda_elastic_budget_sizing_and_fallbacks(self):
+        import os
+
+        vis = dict(self.BASE_CFG["vision"])
+        base_env = {k: v for k, v in os.environ.items() if k != "STRATA_VIT_CUDA_FAST"}
+        base_env["STRATA_VISION_CUDA_ELASTIC_BUDGET"] = "1"
+
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            # 586 MiB Q8_0 -> 1,536 MiB @ 1024 tok
+            with mock.patch("os.path.getsize", return_value=586 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+            # 861 MiB BF16 -> 1,792 MiB @ 1024 tok; legacy 3,674 MiB @ 16384 without STRATA_VIT_CUDA_FAST=1
+            with mock.patch("os.path.getsize", return_value=861 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1792)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 0), 3674)
+                # Explicit elastic_mib override is always honored
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": 2500}, 1024), 2500)
+                # HIP / SYCL reader executables stay untouched
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "exe": "/e/strata-vision-hip"}, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "exe": "/e/strata-vision-sycl"}, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "exe": "/e/strata-vision-hip"}, 16384), 3674)
+
+            # Unreadable mmproj falls back to legacy 2048 / 3674
+            with mock.patch("os.path.getsize", side_effect=OSError("missing")):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+            # Sub-8-bit quantized mmproj (< 512 MiB, expanded to F16 on GPU) falls back to legacy 2048 / 3674
+            with mock.patch("os.path.getsize", return_value=300 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+        # STRATA_VIT_Q8_EXPAND=1 expands Q8_0 weights to F16 -> falls back to legacy 2048 / 3674
+        q8_expand_env = {**base_env, "STRATA_VIT_Q8_EXPAND": "1", "STRATA_VIT_CUDA_FAST": "1"}
+        with mock.patch.dict(os.environ, q8_expand_env, clear=True):
+            with mock.patch("os.path.getsize", return_value=586 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+        # With STRATA_VIT_CUDA_FAST=1 (dead 1 GiB score buffer omitted), 16,384-token budget drops below legacy 3,674
+        fast_env = {**base_env, "STRATA_VIT_CUDA_FAST": "1"}
+        with mock.patch.dict(os.environ, fast_env, clear=True):
+            with mock.patch("os.path.getsize", return_value=861 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1792)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2944)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 0), 2944)
+            with mock.patch("os.path.getsize", return_value=586 * (1 << 20)):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+
+    def test_cuda_elastic_budget_on_demand_24g_vs_96g_and_guards(self):
+        import os
+        import serve.server as S
+
+        env = {**os.environ, "STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # 24 GiB CUDA + strata-poly + --batch 2 -> True; apply_vision_defaults sets elastic=True and NOT elastic_release_after_encode
+            with mock.patch.object(S, "_cuda_gpu_total_mib", return_value=24564):
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--slots", "2"])))
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--kv-grow"])))
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--vision"], parallel=2)))
+                applied = S.apply_vision_defaults(self._cfg())
+                self.assertIs(applied["vision"]["elastic"], True)
+                self.assertNotIn("elastic_release_after_encode", applied["vision"])
+
+                # Multi-GPU (--layer-split, --layer-split=..., gpu=[0, 1], --peer-device, --peer-device=...) stays False
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--layer-split", "0.5"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--layer-split=0.5"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--batch", "2", "--layer-split", "0.5"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(gpu=[0, 1])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--peer-device", "1"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--peer-device=1"])))
+
+                # replicas / split_serve / multi-GPU CUDA_VISIBLE_DEVICES (when top-level gpu omitted) stay False
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(replicas=2)))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(split_serve={"prefill_gpu": 0, "decode_gpu": 1})))
+                no_gpu_multi_cvd = self._cfg(env={"CUDA_VISIBLE_DEVICES": "0,1"})
+                no_gpu_multi_cvd.pop("gpu", None)
+                self.assertFalse(S.vision_on_demand_by_default(no_gpu_multi_cvd))
+
+                # Non-poly strata engine + --batch 2 stays False
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(exe="/e/strata")))
+
+            # 96 GiB CUDA + --batch 4 stays False (resident encoder)
+            with mock.patch.object(S, "_cuda_gpu_total_mib", return_value=97887):
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision", "--batch", "4"])))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg(args=["--vision"], parallel=4)))
+
+    def test_cuda_fast_handoff_skips_sleep_only_when_vram_free_sufficient(self):
+        import os
+
+        env = {**os.environ, "STRATA_VISION_CUDA_FAST_HANDOFF": "1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # vram_free_mib >= elastic_mib -> skip 0.2 s sleep
+            svc, _, vis = self._make_handoff_service({"vram_free_mib": 1792})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc._vision_up()
+            m_sleep.assert_not_called()
+            self.assertEqual(vis.starts, 1)
+
+            # vram_free_mib < elastic_mib -> still sleep 0.2 s
+            svc2, _, _ = self._make_handoff_service({"vram_free_mib": 1024})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc2._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+            # vram_free_mib missing -> still sleep 0.2 s
+            svc3, _, _ = self._make_handoff_service({})
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc3._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+    def test_cuda_gpu_total_mib_uses_cvd_first_token_or_explicit_gpu(self):
+        import os
+        import serve.server as S
+
+        ok = mock.Mock(returncode=0, stdout="24564\n")
+        no_gpu_cfg = self._cfg()
+        no_gpu_cfg.pop("gpu", None)
+
+        # Unset CUDA_VISIBLE_DEVICES defaults to GPU 0
+        env_no_cvd = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, env_no_cvd, clear=True):
+                self.assertEqual(S._cuda_gpu_total_mib(no_gpu_cfg), 24564)
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "0"])
+
+        # os.environ CUDA_VISIBLE_DEVICES uses first token
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}, clear=False):
+                self.assertEqual(S._cuda_gpu_total_mib(no_gpu_cfg), 24564)
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "3"])
+
+        # cfg["env"]["CUDA_VISIBLE_DEVICES"] takes precedence over os.environ
+        cfg_env_cvd = {**no_gpu_cfg, "env": {"CUDA_VISIBLE_DEVICES": "5,2"}}
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}, clear=False):
+                self.assertEqual(S._cuda_gpu_total_mib(cfg_env_cvd), 24564)
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "5"])
+
+        # Empty / "-1" / "none" CUDA_VISIBLE_DEVICES means no visible GPU -> return None (do not query GPU 0)
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            for disabled in ("", "-1", "none", "None"):
+                m_run.reset_mock()
+                with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": disabled}, clear=False):
+                    self.assertIsNone(S._cuda_gpu_total_mib(no_gpu_cfg))
+                m_run.assert_not_called()
+                with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=False):
+                    self.assertIsNone(S._cuda_gpu_total_mib({**no_gpu_cfg, "env": {"CUDA_VISIBLE_DEVICES": disabled}}))
+                m_run.assert_not_called()
+
+        # Explicit cfg["gpu"] takes precedence over both cfg["env"] and os.environ
+        with mock.patch("serve.server.subprocess.run", return_value=ok) as m_run:
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}, clear=False):
+                self.assertEqual(S._cuda_gpu_total_mib(self._cfg(gpu=2, env={"CUDA_VISIBLE_DEVICES": "5"})), 24564)
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "2"])
+
+
+class TestWin8gSm120ElasticVisionDefault(unittest.TestCase):
+    """Strictly hardware-tier-whitelisted Windows 8 GiB sm_120 WDDM elastic GPU vision defaults:
+    positive tier match, non-matching GPU/OS/backend/multi-GPU byte-identical baseline, and
+    explicit override / STRATA_CUDA_AUTOTUNE rollback precedence."""
+
+    BASE_CFG = {
+        "exe": "C:/e/strata-poly.exe",
+        "backend": "cuda",
+        "gpu": 0,
+        "args": ["--max-context", "32768", "--vision", "--batch", "2"],
+        "vision": {
+            "exe": "C:/e/strata-vision.exe",
+            "mmproj": "C:/m/mmproj-Q8_0.gguf",
+            "model": "C:/m/model.gguf",
+            "gpu": True,
+            "max_tokens": 1024,
+        },
+    }
+    _STRIP_ENV_KEYS = (
+        "STRATA_VISION_CUDA_ELASTIC_BUDGET",
+        "STRATA_VISION_CUDA_FAST_HANDOFF",
+        "STRATA_VIT_CUDA_FAST",
+        "STRATA_VIT_Q8_EXPAND",
+        "STRATA_CUDA_AUTOTUNE",
+        "STRATA_CUDA_WIN8G_LOW_RAM",
+        "CUDA_VISIBLE_DEVICES",
+    )
+
+    def _cfg(self, **over):
+        import copy
+        c = copy.deepcopy(self.BASE_CFG)
+        for k, v in over.items():
+            if k == "vision":
+                c["vision"].update(v)
+            else:
+                c[k] = v
+        return c
+
+    def _clean_env(self, extra: dict | None = None) -> dict:
+        import os
+        env = {k: v for k, v in os.environ.items() if k not in self._STRIP_ENV_KEYS}
+        if extra:
+            env.update(extra)
+        return env
+
+    @contextlib.contextmanager
+    def _mock_topology(
+        self,
+        *,
+        platform_name: str = "win32",
+        machine: str = "AMD64",
+        smi_stdout: str = "8151, 12.0, WDDM\n",
+        smi_rc: int = 0,
+        host_ram_gib: float = 31.3,
+        mmproj_bytes: int = 586 * (1 << 20),
+        env_extra: dict | None = None,
+        shared_nv: bool = False,
+    ):
+        import os
+        import serve.server as S
+
+        smi_res = mock.Mock(returncode=smi_rc, stdout=smi_stdout)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self._clean_env(env_extra), clear=True))
+            stack.enter_context(mock.patch.object(sys, "platform", platform_name))
+            stack.enter_context(mock.patch("platform.machine", return_value=machine))
+            stack.enter_context(mock.patch.object(S, "_qwen4_host_ram_gib", return_value=host_ram_gib))
+            stack.enter_context(mock.patch("serve.server.vision_reader.shared_memory_nvidia_host", return_value=shared_nv))
+            m_run = stack.enter_context(mock.patch("serve.server.subprocess.run", return_value=smi_res))
+            stack.enter_context(mock.patch("serve.server.os.path.getsize", return_value=mmproj_bytes))
+            yield m_run
+
+    def _make_handoff_service(self, vram_return: dict, *, vision_obj=None, elastic_mib: int = 1536):
+        d = tempfile.mkdtemp()
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        orig_vram = eng.vram
+
+        def fake_vram(reserve_mib, timeout=120.0, device=None):
+            res = orig_vram(reserve_mib, timeout=timeout, device=device)
+            res.pop("vram_free_mib", None)
+            res.update(vram_return)
+            return res
+
+        eng.vram = fake_vram
+        if vision_obj is None:
+            vis = ElasticVision(d)
+            vis.elastic_mib = elastic_mib
+        else:
+            vis = vision_obj
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vis)
+        svc.free_vram_mib = lambda: None
+        return svc, eng, vis
+
+    def _make_real_vision(self, vcfg: dict, *, env: dict | None = None, allow_win8g_default: bool = True) -> Vision:
+        v = Vision(vcfg, env=env, lazy=True, allow_win8g_default=allow_win8g_default)
+        v.started = []
+
+        def fake_start():
+            v.started.append(v.spawn[0][0])
+            v.proc = mock.Mock()
+            v.proc.poll.return_value = None
+            v.stopped = False
+
+        v._start_reader = fake_start
+        v.close = lambda: None
+        return v
+
+    def test_win8g_sm120_positive_tier_match_zero_env(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # Q8_0 (586 MiB): 1,536 MiB @ 1024 tok, 2,688 MiB @ 16384 tok (fast_vit auto-ON)
+        with self._mock_topology(mmproj_bytes=586 * (1 << 20)):
+            self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+            self.assertTrue(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertTrue(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertTrue(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 0), 2688)
+
+            # on-demand default ON for --batch 2 and --kv-grow
+            self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+            self.assertTrue(S.vision_on_demand_by_default(self._cfg(args=["--max-context", "32768", "--vision", "--kv-grow"])))
+
+            # apply_vision_defaults turns on elastic, elastic_release_after_encode, fast_warmup, and vram_elastic
+            applied = S.apply_vision_defaults(self._cfg())
+            self.assertIs(applied["vision"]["elastic"], True)
+            self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(applied["vision"]["fast_warmup"], True)
+            self.assertIs(applied["vram_elastic"], True)
+
+            # Service._vision_up skips 0.2 s sleep iff vram_free_mib >= 1536 (both Vision and ElasticVision)
+            for make_vis in (
+                lambda: None,
+                lambda: self._make_real_vision({**vis, "elastic": True}),
+            ):
+                svc, _, _ = self._make_handoff_service({"vram_free_mib": 1536}, vision_obj=make_vis())
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc._vision_up()
+                m_sleep.assert_not_called()
+
+                svc_low, _, _ = self._make_handoff_service({"vram_free_mib": 1024}, vision_obj=make_vis())
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_low._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+                svc_miss, _, _ = self._make_handoff_service({}, vision_obj=make_vis())
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_miss._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+        # BF16 (861 MiB): 1,792 MiB @ 1024 tok, 2,944 MiB @ 16384 tok
+        with self._mock_topology(mmproj_bytes=861 * (1 << 20)):
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1792)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2944)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 0), 2944)
+
+        # Inclusive VRAM boundary checks (7 GiB = 7168 MiB and 10 GiB = 10240 MiB, 28.0 GiB host RAM)
+        for vram_mib in (7 * 1024, 10 * 1024):
+            with self.subTest(vram_mib=vram_mib), self._mock_topology(
+                smi_stdout=f"{vram_mib}, 12.0, WDDM\n", host_ram_gib=28.0
+            ):
+                self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+
+    def test_cuda_gpu_info_windows_csv_and_selector_precedence(self):
+        import serve.server as S
+
+        with self._mock_topology(smi_stdout="8151, 12.0, WDDM\n") as m_run:
+            info = S._cuda_gpu_info(self._cfg(gpu=0))
+            self.assertEqual(info, {"total_mib": 8151, "compute_cap": (12, 0), "driver_model": "WDDM"})
+            cmd = m_run.call_args[0][0]
+            self.assertEqual(cmd[:3], ["nvidia-smi", "-i", "0"])
+            self.assertIn("--query-gpu=memory.total,compute_cap,driver_model.current", cmd)
+
+        # Selector precedence: cuda_device > gpu > cfg.env.CUDA_VISIBLE_DEVICES > env > os.environ > "0"
+        with self._mock_topology(env_extra={"CUDA_VISIBLE_DEVICES": "9"}) as m_run:
+            # 1. cuda_device (including 0) wins over gpu, cfg.env, env, os.environ
+            S._cuda_gpu_info({"cuda_device": 0, "gpu": 2, "env": {"CUDA_VISIBLE_DEVICES": "5"}}, env={"CUDA_VISIBLE_DEVICES": "4"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "0"])
+
+            # 2. gpu wins over cfg.env, env, os.environ
+            S._cuda_gpu_info({"gpu": 2, "env": {"CUDA_VISIBLE_DEVICES": "5"}}, env={"CUDA_VISIBLE_DEVICES": "4"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "2"])
+
+            # 3. cfg.env.CUDA_VISIBLE_DEVICES wins over env and os.environ
+            S._cuda_gpu_info({"gpu": True, "env": {"CUDA_VISIBLE_DEVICES": "5,1"}}, env={"CUDA_VISIBLE_DEVICES": "4"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "5"])
+
+            # 4. explicit env["CUDA_VISIBLE_DEVICES"] wins over os.environ
+            S._cuda_gpu_info({"gpu": True}, env={"CUDA_VISIBLE_DEVICES": "4,2"})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "4"])
+
+            # 5. os.environ["CUDA_VISIBLE_DEVICES"] when unset in cfg.env and env
+            S._cuda_gpu_info({"gpu": True}, env={})
+            self.assertEqual(m_run.call_args[0][0][:3], ["nvidia-smi", "-i", "9"])
+
+            # Disabled CUDA_VISIBLE_DEVICES returns None without spawning nvidia-smi
+            for disabled in ("", "-1", "none", "None"):
+                m_run.reset_mock()
+                self.assertIsNone(S._cuda_gpu_info({"gpu": True}, env={"CUDA_VISIBLE_DEVICES": disabled}))
+                m_run.assert_not_called()
+
+        # Non-Windows uses baseline single-column query
+        with self._mock_topology(platform_name="linux", machine="x86_64", smi_stdout="24564\n") as m_run:
+            info = S._cuda_gpu_info(self._cfg(gpu=0))
+            self.assertEqual(info, {"total_mib": 24564, "compute_cap": None, "driver_model": None})
+            self.assertIn("--query-gpu=memory.total", m_run.call_args[0][0])
+
+    def test_non_matching_tiers_backends_and_multi_gpu_stay_byte_identical(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # Hardware / OS mismatches (all stay 2048/3674, on_demand=False with --batch 2, sleep(0.2) called)
+        hw_cases = [
+            ("linux_sm120_8g", dict(platform_name="linux", machine="x86_64", smi_stdout="8151, 12.0, WDDM\n")),
+            ("linux_sm120_96g", dict(platform_name="linux", machine="x86_64", smi_stdout="97887, 12.0, N/A\n")),
+            ("linux_sm89_24g", dict(platform_name="linux", machine="x86_64", smi_stdout="24564, 8.9, N/A\n")),
+            ("win_sm89_8g", dict(platform_name="win32", smi_stdout="8151, 8.9, WDDM\n")),
+            ("win_sm86_8g", dict(platform_name="win32", smi_stdout="8151, 8.6, WDDM\n")),
+            ("win_sm121_8g", dict(platform_name="win32", smi_stdout="8151, 12.1, WDDM\n")),
+            ("win_sm120_6g", dict(platform_name="win32", smi_stdout="6144, 12.0, WDDM\n")),
+            ("win_sm120_12g", dict(platform_name="win32", smi_stdout="12288, 12.0, WDDM\n")),
+            ("win_sm120_16g", dict(platform_name="win32", smi_stdout="16384, 12.0, WDDM\n")),
+            ("win_sm120_8g_tcc", dict(platform_name="win32", smi_stdout="8151, 12.0, TCC\n")),
+            ("win_sm120_8g_low_ram", dict(platform_name="win32", smi_stdout="8151, 12.0, WDDM\n", host_ram_gib=16.0)),
+            ("win_smi_fail", dict(platform_name="win32", smi_stdout="", smi_rc=1)),
+            ("win_smi_1col", dict(platform_name="win32", smi_stdout="8151\n")),
+        ]
+        for label, kw in hw_cases:
+            with self.subTest(case=label), self._mock_topology(**kw) as m_run:
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                # Non-batch plain NVIDIA config must NOT receive elastic_release_after_encode or fast_warmup
+                plain = S.apply_vision_defaults(self._cfg(args=["--max-context", "32768", "--vision"]))
+                self.assertNotIn("elastic_release_after_encode", plain["vision"])
+                self.assertNotIn("fast_warmup", plain["vision"])
+                svc, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, elastic_mib=2048)
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+                if kw.get("platform_name") == "linux":
+                    m_run.assert_not_called()
+
+        # HIP / SYCL on Windows 8G sm_120 host stay untouched
+        with self._mock_topology():
+            for backend, exe in (("hip", "C:/e/strata-vision-hip.exe"), ("sycl", "C:/e/strata-vision-sycl.exe")):
+                with self.subTest(backend=backend):
+                    cfg_b = self._cfg(backend=backend, vision={"exe": exe})
+                    self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_b))
+                    self.assertEqual(Vision.elastic_ask_mib(cfg_b["vision"], 1024), 2048)
+                    self.assertEqual(Vision.elastic_ask_mib(cfg_b["vision"], 16384), 3674)
+                    self.assertFalse(S.vision_on_demand_by_default(cfg_b))
+                    v_b = self._make_real_vision({**cfg_b["vision"], "elastic": True})
+                    self.assertFalse(v_b._cuda_fast_handoff_default)
+                    svc_b, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_b)
+                    with mock.patch("serve.server.time.sleep") as m_sleep:
+                        svc_b._vision_up()
+                    m_sleep.assert_called_once_with(0.2)
+
+        # macOS (darwin) never runs nvidia-smi and keeps macOS sizing
+        with self._mock_topology(platform_name="darwin", machine="arm64") as m_run:
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg(backend="metal")))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1024)
+            m_run.assert_not_called()
+
+        # Multi-GPU and non-poly configs on Windows 8G sm_120 stay OFF
+        with self._mock_topology():
+            no_gpu_multi_cvd = self._cfg(env={"CUDA_VISIBLE_DEVICES": "0,1"})
+            no_gpu_multi_cvd.pop("gpu", None)
+            multi_and_nonpoly = [
+                ("gpu_list_2", self._cfg(gpu=[0, 1])),
+                ("layer_split", self._cfg(args=["--vision", "--batch", "2", "--layer-split", "0.5"])),
+                ("layer_split_eq", self._cfg(args=["--vision", "--batch", "2", "--layer-split=0.5"])),
+                ("peer_device", self._cfg(args=["--vision", "--batch", "2", "--peer-device", "1"])),
+                ("peer_device_eq", self._cfg(args=["--vision", "--batch", "2", "--peer-device=1"])),
+                ("replicas_2", self._cfg(replicas=2)),
+                ("split_serve", self._cfg(split_serve={"prefill_gpu": 0, "decode_gpu": 1})),
+                ("cvd_multi", no_gpu_multi_cvd),
+                ("non_poly_strata", self._cfg(exe="C:/e/strata.exe")),
+            ]
+            for label, cfg_m in multi_and_nonpoly:
+                with self.subTest(case=label):
+                    self.assertFalse(S.vision_on_demand_by_default(cfg_m))
+                    if label != "non_poly_strata":
+                        self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_m))
+            # Non-poly plain NVIDIA config does NOT get elastic_release_after_encode or fast_warmup
+            non_poly_plain = S.apply_vision_defaults(self._cfg(exe="C:/e/strata.exe", args=["--vision"]))
+            self.assertIs(non_poly_plain["vision"]["elastic"], True)
+            self.assertNotIn("elastic_release_after_encode", non_poly_plain["vision"])
+            self.assertNotIn("fast_warmup", non_poly_plain["vision"])
+
+    def test_explicit_overrides_rollback_and_allow_win8g_default(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        with self._mock_topology():
+            # 1. Explicit vision.elastic_mib always wins
+            for explicit_mib in (2048, 2500, 1024):
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": explicit_mib}, 1024), explicit_mib)
+                self.assertEqual(Vision.elastic_ask_mib({**vis, "elastic_mib": explicit_mib}, 16384), explicit_mib)
+
+            # 2. Explicit vision.elastic=False, elastic_release_after_encode=False, and fast_warmup=False/None win
+            opt_out_el = S.apply_vision_defaults(self._cfg(vision={"elastic": False}))
+            self.assertIs(opt_out_el["vision"]["elastic"], False)
+            self.assertNotIn("elastic_release_after_encode", opt_out_el["vision"])
+            self.assertNotIn("fast_warmup", opt_out_el["vision"])
+
+            opt_out_rel = S.apply_vision_defaults(self._cfg(vision={"elastic_release_after_encode": False}))
+            self.assertIs(opt_out_rel["vision"]["elastic"], True)
+            self.assertIs(opt_out_rel["vision"]["elastic_release_after_encode"], False)
+            self.assertIs(opt_out_rel["vision"]["fast_warmup"], True)
+
+            opt_out_fw = S.apply_vision_defaults(self._cfg(vision={"fast_warmup": False}))
+            self.assertIs(opt_out_fw["vision"]["elastic"], True)
+            self.assertIs(opt_out_fw["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(opt_out_fw["vision"]["fast_warmup"], False)
+
+            opt_none_fw = S.apply_vision_defaults(self._cfg(vision={"fast_warmup": None}))
+            self.assertIsNone(opt_none_fw["vision"]["fast_warmup"])
+
+            # 3. Vision(..., allow_win8g_default=False) keeps 2048 and sleep(0.2) unless explicit env =1
+            v_dis = self._make_real_vision({**vis, "elastic": True}, allow_win8g_default=False)
+            self.assertEqual(v_dis.elastic_mib, 2048)
+            self.assertFalse(v_dis._cuda_fast_handoff_default)
+            svc_dis, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_dis)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_dis._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+        # Explicit env =1 still activates budget and fast handoff even when allow_win8g_default=False
+        with self._mock_topology(env_extra={
+            "STRATA_VISION_CUDA_ELASTIC_BUDGET": "1",
+            "STRATA_VISION_CUDA_FAST_HANDOFF": "1",
+            "STRATA_VIT_CUDA_FAST": "1",
+        }):
+            v_ov = self._make_real_vision({**vis, "elastic": True}, allow_win8g_default=False)
+            self.assertEqual(v_ov.elastic_mib, 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384, allow_win8g_default=False), 2688)
+            svc_ov, _, _ = self._make_handoff_service({"vram_free_mib": 2048}, vision_obj=v_ov)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_ov._vision_up()
+            m_sleep.assert_not_called()
+
+        # 4. Individual rollback env vars on Win8G sm_120
+        for off_val in ("0", "off", "false", "no"):
+            with self.subTest(budget_off=off_val), self._mock_topology(
+                env_extra={"STRATA_VISION_CUDA_ELASTIC_BUDGET": off_val}
+            ):
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                plain = S.apply_vision_defaults(self._cfg(args=["--vision"]))
+                self.assertNotIn("elastic_release_after_encode", plain["vision"])
+
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_FAST_HANDOFF": "0"}):
+            v_fh0 = self._make_real_vision({**vis, "elastic": True})
+            svc_fh0, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_fh0)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_fh0._vision_up()
+            m_sleep.assert_called_once_with(0.2)
+
+        with self._mock_topology(env_extra={"STRATA_VIT_CUDA_FAST": "0"}):
+            self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+
+        # 5. Global STRATA_CUDA_AUTOTUNE rollback turns all three features + release_after_encode OFF
+        for off_val in ("0", "off", "false", "no"):
+            with self.subTest(autotune_off=off_val), self._mock_topology(
+                env_extra={"STRATA_CUDA_AUTOTUNE": off_val}
+            ):
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertFalse(S._cuda_elastic_budget_enabled(self._cfg()))
+                self.assertFalse(S._cuda_fast_handoff_enabled(self._cfg()))
+                self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                plain = S.apply_vision_defaults(self._cfg(args=["--vision"]))
+                self.assertNotIn("elastic_release_after_encode", plain["vision"])
+                v_at0 = self._make_real_vision({**vis, "elastic": True})
+                svc_at0, _, _ = self._make_handoff_service({"vram_free_mib": 4096}, vision_obj=v_at0)
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_at0._vision_up()
+                m_sleep.assert_called_once_with(0.2)
+
+        # 6. Explicit feature env =1 STILL overrides STRATA_CUDA_AUTOTUNE=0
+        with self._mock_topology(env_extra={
+            "STRATA_CUDA_AUTOTUNE": "0",
+            "STRATA_VISION_CUDA_ELASTIC_BUDGET": "1",
+            "STRATA_VISION_CUDA_FAST_HANDOFF": "1",
+            "STRATA_VIT_CUDA_FAST": "1",
+        }):
+            self.assertTrue(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertTrue(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertTrue(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+            self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+            v_over = self._make_real_vision({**vis, "elastic": True})
+            svc_over, _, _ = self._make_handoff_service({"vram_free_mib": 1536}, vision_obj=v_over)
+            with mock.patch("serve.server.time.sleep") as m_sleep:
+                svc_over._vision_up()
+            m_sleep.assert_not_called()
+
+    def test_win8g_vision_default_allowed_and_expert_gpu_guards(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+        # Positive single-GPU strata-poly CUDA match (explicit backend or None)
+        self.assertTrue(S._win8g_vision_default_allowed(self._cfg(), vis))
+        self.assertTrue(S._win8g_vision_default_allowed(self._cfg(backend=None), vis))
+        self.assertTrue(S._win8g_vision_default_allowed(self._cfg()))
+
+        # All disallowed configs: --expert-gpu, pinned cuda_device, multi-GPU, split, replicas, non-poly, non-CUDA
+        disallowed = [
+            ("expert_gpu_space", self._cfg(args=["--vision", "--batch", "2", "--expert-gpu", "1"]), vis),
+            ("expert_gpu_eq", self._cfg(args=["--vision", "--batch", "2", "--expert-gpu=1"]), vis),
+            ("vcfg_cuda_device_0", self._cfg(), {**vis, "cuda_device": 0}),
+            ("cfg_vision_cuda_device", self._cfg(vision={"cuda_device": 1}), None),
+            ("gpu_list_2", self._cfg(gpu=[0, 1]), vis),
+            ("layer_split", self._cfg(args=["--vision", "--layer-split", "0.5"]), vis),
+            ("layer_split_eq", self._cfg(args=["--vision", "--layer-split=0.5"]), vis),
+            ("peer_device", self._cfg(args=["--vision", "--peer-device", "1"]), vis),
+            ("replicas_2", self._cfg(replicas=2), vis),
+            ("split_serve", self._cfg(split_serve={"prefill_gpu": 0, "decode_gpu": 1}), vis),
+            ("non_poly_strata", self._cfg(exe="C:/e/strata.exe"), vis),
+            ("hip_backend", self._cfg(backend="hip"), vis),
+            ("sycl_backend", self._cfg(backend="sycl"), vis),
+        ]
+        for label, cfg_case, vcfg_case in disallowed:
+            with self.subTest(case=label):
+                self.assertFalse(S._win8g_vision_default_allowed(cfg_case, vcfg_case))
+
+        # --expert-gpu and vision.cuda_device also fail closed in _is_win_sm120_8g_wddm_gpu / vision_on_demand_by_default
+        with self._mock_topology() as m_run:
+            for args in (
+                ["--vision", "--batch", "2", "--expert-gpu", "1"],
+                ["--vision", "--batch", "2", "--expert-gpu=1"],
+            ):
+                cfg_eg = self._cfg(args=args)
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_eg))
+                self.assertFalse(S.vision_on_demand_by_default(cfg_eg))
+            cfg_pinned = self._cfg(vision={"cuda_device": 0})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_pinned))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_pinned))
+            m_run.assert_not_called()
+
+    def test_cfg_env_overrides_and_single_nvidia_smi_spawn_bounds(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # 1. cfg["env"] carrying STRATA_CUDA_AUTOTUNE="0" rolls back even when os.environ has STRATA_CUDA_AUTOTUNE="1"
+        with self._mock_topology(env_extra={"STRATA_CUDA_AUTOTUNE": "1"}) as m_run:
+            cfg_at0 = self._cfg(env={"STRATA_CUDA_AUTOTUNE": "0"})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_at0))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_at0))
+            plain_at0 = S.apply_vision_defaults(self._cfg(args=["--vision"], env={"STRATA_CUDA_AUTOTUNE": "0"}))
+            self.assertNotIn("elastic_release_after_encode", plain_at0["vision"])
+            self.assertNotIn("fast_warmup", plain_at0["vision"])
+            m_run.assert_not_called()
+
+        # 2. cfg["env"] carrying STRATA_VISION_CUDA_ELASTIC_BUDGET="0" overrides os.environ="1"
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"}) as m_run:
+            cfg_b0 = self._cfg(env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"})
+            self.assertFalse(S._cuda_elastic_budget_enabled(cfg_b0))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_b0))
+            plain_b0 = S.apply_vision_defaults(
+                self._cfg(args=["--vision"], env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"})
+            )
+            self.assertNotIn("elastic_release_after_encode", plain_b0["vision"])
+            self.assertEqual(Vision.elastic_ask_mib({**vis, "env": {"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"}}, 1024), 2048)
+            m_run.assert_not_called()
+
+        # 3. cfg["env"] carrying STRATA_VISION_CUDA_ELASTIC_BUDGET="1" overrides os.environ="0"
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "0"}):
+            cfg_b1 = self._cfg(env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"})
+            self.assertTrue(S._cuda_elastic_budget_enabled(cfg_b1))
+            self.assertTrue(S.vision_on_demand_by_default(cfg_b1))
+            applied_b1 = S.apply_vision_defaults(cfg_b1)
+            self.assertIs(applied_b1["vision"]["elastic"], True)
+            self.assertIs(applied_b1["vision"]["elastic_release_after_encode"], True)
+            self.assertEqual(Vision.elastic_ask_mib({**vis, "env": {"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1"}}, 1024), 1536)
+
+        # 4. Single nvidia-smi spawn bound: apply_vision_defaults(cfg) <= 1 spawn on Win8G 0-env
+        with self._mock_topology() as m_run:
+            applied = S.apply_vision_defaults(self._cfg())
+            self.assertIs(applied["vision"]["elastic"], True)
+            self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+            self.assertIs(applied["vram_elastic"], True)
+            self.assertLessEqual(m_run.call_count, 1)
+
+        # 5. Single nvidia-smi spawn bound: Vision(vis, lazy=True) <= 1 spawn on Win8G 0-env
+        with self._mock_topology() as m_run:
+            v = self._make_real_vision({**vis, "elastic": True})
+            self.assertEqual(v.elastic_mib, 1536)
+            self.assertTrue(v._cuda_fast_handoff_default)
+            self.assertLessEqual(m_run.call_count, 1)
+
+        # 6. Explicit STRATA_VISION_CUDA_FAST_HANDOFF skips extra probe in Vision.__init__
+        with self._mock_topology(env_extra={"STRATA_VISION_CUDA_FAST_HANDOFF": "0"}) as m_run:
+            v_explicit_mib = self._make_real_vision({**vis, "elastic": True, "elastic_mib": 2048})
+            self.assertEqual(v_explicit_mib.elastic_mib, 2048)
+            self.assertFalse(v_explicit_mib._cuda_fast_handoff_default)
+            self.assertEqual(m_run.call_count, 0)
+
+    def test_win8g_sm120_low_ram_16g_opt_in_and_guards(self):
+        import serve.server as S
+
+        vis = dict(self.BASE_CFG["vision"])
+
+        # 1. 16 GiB RAM with default unset STRATA_CUDA_WIN8G_LOW_RAM stays OFF (byte-identical baseline).
+        with self._mock_topology(host_ram_gib=16.0):
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+            self.assertFalse(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertFalse(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+            self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 3674)
+            self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+
+        # 2. 16 GiB RAM + STRATA_CUDA_WIN8G_LOW_RAM truthy activates all Win8G vision features.
+        for truthy in ("1", "true", "on", "yes", "TRUE"):
+            with self.subTest(low_ram=truthy), self._mock_topology(
+                host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": truthy}
+            ):
+                self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertTrue(S._cuda_elastic_budget_enabled(self._cfg()))
+                self.assertTrue(S._cuda_fast_handoff_enabled(self._cfg()))
+                self.assertTrue(S._cuda_vit_fast_enabled(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 1536)
+                self.assertEqual(Vision.elastic_ask_mib(vis, 16384), 2688)
+                self.assertTrue(S.vision_on_demand_by_default(self._cfg()))
+                applied = S.apply_vision_defaults(self._cfg())
+                self.assertIs(applied["vision"]["elastic"], True)
+                self.assertIs(applied["vision"]["elastic_release_after_encode"], True)
+                self.assertIs(applied["vram_elastic"], True)
+                v_16g = self._make_real_vision({**vis, "elastic": True})
+                self.assertEqual(v_16g.elastic_mib, 1536)
+                self.assertTrue(v_16g._cuda_fast_handoff_default)
+                svc_16g, _, _ = self._make_handoff_service({"vram_free_mib": 1536}, vision_obj=v_16g)
+                with mock.patch("serve.server.time.sleep") as m_sleep:
+                    svc_16g._vision_up()
+                m_sleep.assert_not_called()
+
+        # 3. 12.0 GiB inclusive floor accepted; < 12.0 GiB (11.9 GiB, 8.0 GiB) rejected even with opt-in.
+        with self._mock_topology(host_ram_gib=12.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}):
+            self.assertTrue(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+        for too_low in (11.9, 8.0, 0.0):
+            with self.subTest(ram_gib=too_low), self._mock_topology(
+                host_ram_gib=too_low, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}
+            ) as m_run:
+                self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+                self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+                self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+                m_run.assert_not_called()
+
+        # 4. STRATA_CUDA_AUTOTUNE=0 overrides STRATA_CUDA_WIN8G_LOW_RAM=1.
+        with self._mock_topology(
+            host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1", "STRATA_CUDA_AUTOTUNE": "0"}
+        ) as m_run:
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(self._cfg()))
+            self.assertFalse(S._cuda_elastic_budget_enabled(self._cfg()))
+            self.assertFalse(S._cuda_fast_handoff_enabled(self._cfg()))
+            self.assertFalse(S._cuda_vit_fast_enabled(self._cfg()))
+            self.assertEqual(Vision.elastic_ask_mib(vis, 1024), 2048)
+            self.assertFalse(S.vision_on_demand_by_default(self._cfg()))
+            m_run.assert_not_called()
+
+        # 5. cfg["env"] precedence over os.environ and propagation through child_env/vision_env.
+        with self._mock_topology(host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "0"}):
+            cfg_on = self._cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "1"})
+            self.assertTrue(S._is_win_sm120_8g_wddm_gpu(cfg_on))
+            self.assertTrue(S.vision_on_demand_by_default(cfg_on))
+            applied_on = S.apply_vision_defaults(cfg_on)
+            self.assertIs(applied_on["vision"]["elastic"], True)
+            self.assertIs(applied_on["vision"]["elastic_release_after_encode"], True)
+            self.assertEqual(
+                Vision.elastic_ask_mib({**vis, "env": {"STRATA_CUDA_WIN8G_LOW_RAM": "1"}}, 1024), 1536
+            )
+            c_env = S.child_env(cfg_on)
+            v_env = S.vision_env(cfg_on, c_env)
+            self.assertEqual(c_env.get("STRATA_CUDA_WIN8G_LOW_RAM"), "1")
+            self.assertEqual(v_env.get("STRATA_CUDA_WIN8G_LOW_RAM"), "1")
+            v_child = self._make_real_vision({**vis, "elastic": True}, env=v_env)
+            self.assertEqual(v_child.elastic_mib, 1536)
+            self.assertTrue(v_child._cuda_fast_handoff_default)
+
+        with self._mock_topology(host_ram_gib=16.0, env_extra={"STRATA_CUDA_WIN8G_LOW_RAM": "1"}):
+            cfg_off = self._cfg(env={"STRATA_CUDA_WIN8G_LOW_RAM": "0"})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_off))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_off))
+            self.assertEqual(
+                Vision.elastic_ask_mib({**vis, "env": {"STRATA_CUDA_WIN8G_LOW_RAM": "0"}}, 1024), 2048
+            )
+            cfg_at0 = self._cfg(env={"STRATA_CUDA_AUTOTUNE": "0"})
+            self.assertFalse(S._is_win_sm120_8g_wddm_gpu(cfg_at0))
+            self.assertFalse(S.vision_on_demand_by_default(cfg_at0))
 
 
 if __name__ == "__main__":

@@ -51,6 +51,52 @@ inline uint64_t vram_saturating_mul(uint64_t a, uint64_t b) {
     return a > std::numeric_limits<uint64_t>::max() / b ? std::numeric_limits<uint64_t>::max() : a * b;
 }
 
+/// Inputs for the Windows AMD iGPU WDDM Shared (NON_LOCAL) spill guard.
+/// Subtracts intentional Shared UMA expert slabs (`intentional_shared_bytes`) before measuring WDDM spill
+/// above `shared_baseline_bytes`, and combines spill excess with OS RAM floor shortfall via `std::max`
+/// (never `+=`) gated on active spill so desktop RAM usage without GPU spill never penalizes Dedicated VRAM.
+struct WddmSharedGuardInput {
+    uint64_t shared_used_bytes = 0;         ///< max(PDH adapter Shared Usage, DXGI NON_LOCAL CurrentUsage)
+    uint64_t intentional_shared_bytes = 0;  ///< Engine's intentional shared_exp_slabs_ allocation
+    uint64_t os_avail_phys_bytes = 0;       ///< MEMORYSTATUSEX::ullAvailPhys
+    uint64_t os_total_phys_bytes = 0;       ///< MEMORYSTATUSEX::ullTotalPhys
+    bool have_os_mem = false;
+    uint64_t shared_baseline_bytes = uint64_t(2) << 30;  ///< <= 2 GiB normal DWM / pinned overhead
+    uint64_t os_ram_floor_bytes = uint64_t(3) << 30;     ///< >= 3 GiB OS RAM floor on carveout APUs
+    uint64_t carveout_os_max_bytes = uint64_t(36) << 30;
+};
+
+inline uint64_t compute_wddm_shared_guard_tax(const WddmSharedGuardInput& in) {
+    const uint64_t spill_shared = vram_saturating_sub(in.shared_used_bytes, in.intentional_shared_bytes);
+    const uint64_t excess_shared = vram_saturating_sub(spill_shared, in.shared_baseline_bytes);
+    if (excess_shared == 0) return 0;
+    uint64_t os_shortfall = 0;
+    if (in.have_os_mem && in.os_total_phys_bytes > 0 && in.os_total_phys_bytes <= in.carveout_os_max_bytes &&
+        in.os_avail_phys_bytes < in.os_ram_floor_bytes) {
+        os_shortfall = in.os_ram_floor_bytes - in.os_avail_phys_bytes;
+    }
+    return std::max(excess_shared, os_shortfall);
+}
+
+/// Compute Linux AMD iGPU UMA free-budget cap from `/proc/meminfo` `MemAvailable` plus any dedicated BIOS
+/// VRAM carveout free bytes (`/sys/bus/pci/devices/<bdf>/mem_info_vram_{total,used}`), which live outside
+/// `MemAvailable`. Prevents OOM on small-carveout APUs without discarding large BIOS VRAM carveouts.
+inline uint64_t compute_linux_hip_uma_free_cap(uint64_t hip_free_bytes,
+                                               uint64_t mem_available_bytes,
+                                               uint64_t carveout_free_bytes) {
+    if (mem_available_bytes == 0) return hip_free_bytes;
+    const uint64_t os_headroom = std::min<uint64_t>(uint64_t(3) << 30, mem_available_bytes / 8);
+    const uint64_t ram_usable = vram_saturating_sub(mem_available_bytes, os_headroom);
+    const uint64_t safe_uma = vram_saturating_add(ram_usable, carveout_free_bytes);
+    return std::min(hip_free_bytes, safe_uma);
+}
+
+inline uint64_t compute_engine_ledger_vram_bytes(uint64_t dev_alloc_bytes,
+                                                 uint64_t pool_bytes,
+                                                 uint64_t subsystem_bytes = 0) {
+    return vram_saturating_add(vram_saturating_add(dev_alloc_bytes, pool_bytes), subsystem_bytes);
+}
+
 struct VramBudgetConfig {
     uint64_t reserve_bytes = 0;       // ShrinkAndFree / cover() minimum margin
     uint64_t grow_reserve_bytes = 0;  // GrowCache target margin (0 => falls back to reserve_bytes)
@@ -280,6 +326,46 @@ struct VpoolClaimStepInput {
     uint64_t current_pool_bytes = 0;
     uint64_t limit_bytes = 0;
 };
+
+// Guard against WDDM DXGI CurrentUsage lag during bursts of cuMemCreate() calls:
+// never let queried usage fall below initial_usage + already_claimed_bytes.
+inline uint64_t effective_dxgi_usage_with_claimed(uint64_t queried_usage_bytes,
+                                                  uint64_t base_usage_bytes,
+                                                  uint64_t claimed_bytes) noexcept {
+    return std::max(queried_usage_bytes, vram_saturating_add(base_usage_bytes, claimed_bytes));
+}
+
+// Guard against WDDM cudaMemGetInfo lag during bursts of cuMemCreate() calls:
+// never let queried free VRAM exceed initial_free - already_claimed_bytes.
+inline uint64_t effective_cuda_free_with_claimed(uint64_t queried_free_bytes,
+                                                 uint64_t base_free_bytes,
+                                                 uint64_t claimed_bytes) noexcept {
+    return std::min(queried_free_bytes, vram_saturating_sub(base_free_bytes, claimed_bytes));
+}
+
+// Detects a genuine WDDM budget snap-collapse after vpool_claim_to_budget(): raw DXGI budget
+// dropped by at least min_drop_bytes below claim_budget while usage + margin exceeds the snapped budget.
+inline bool should_record_vpool_wddm_cliff_cap(uint64_t claim_budget_bytes,
+                                               uint64_t raw_budget_bytes,
+                                               uint64_t dxgi_usage_bytes,
+                                               uint64_t effective_margin_bytes,
+                                               uint64_t min_drop_bytes = uint64_t(256) << 20) noexcept {
+    return raw_budget_bytes > 0 && claim_budget_bytes > raw_budget_bytes &&
+           (claim_budget_bytes - raw_budget_bytes) >= min_drop_bytes &&
+           vram_saturating_add(dxgi_usage_bytes, effective_margin_bytes) > raw_budget_bytes;
+}
+
+// Keep the pre-clamp raw DXGI budget armed across a short settle window after vpool_claim_to_budget()
+// so a healthy non-shrink poll (e.g. startup first_call or an early mid-gen poll before WDDM updates
+// DXGI budget asynchronously) does not clear wddm_claim_budget_b_ ahead of a delayed cliff snap.
+inline bool should_clear_wddm_claim_budget(int64_t now_ms,
+                                           int64_t claim_ms,
+                                           int64_t settle_ms = 2000) noexcept {
+    if (claim_ms <= 0 || settle_ms <= 0) return true;
+    if (now_ms < claim_ms) return false;
+    return (static_cast<uint64_t>(now_ms) - static_cast<uint64_t>(claim_ms)) >=
+           static_cast<uint64_t>(settle_ms);
+}
 
 // One claim step for --vram-pool.  Always preserves `margin_bytes` of physical free VRAM (`cuda_free_bytes`) and never
 // exceeds `limit_bytes`.  By default (ignore_dxgi_budget == false), also stays `margin_bytes` under the Windows DXGI

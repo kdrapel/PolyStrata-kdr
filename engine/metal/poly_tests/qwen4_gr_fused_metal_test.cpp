@@ -241,7 +241,8 @@ int run_case(const CaseSpec& cs, std::mt19937& rng, g::Stream s, bool check_stoc
                  cs.apply, cs.has_inject, cs.separate_inj,
                  cs.n_embd, hc, hc_lr, cs.rows, eps, r_ref, inj_ref, mix_ref);
 
-    const auto sc = p::q4_gr_fused_scratch_size(cs.n_embd, hc, hc_lr, std::max(cs.rows, 4));
+    // q4_gr_fused_scratch_size caps max_rows at 8; rows > 8 slices in 8-row chunks reusing the 8-row scratch.
+    const auto sc = p::q4_gr_fused_scratch_size(cs.n_embd, hc, hc_lr, std::min(std::max(cs.rows, 4), 8));
     Buffer dwd(wd.raw.size()), dwu(wu.raw.size());
     dwd.put(wd.raw.data(), wd.raw.size());
     dwu.put(wu.raw.data(), wu.raw.size());
@@ -314,7 +315,7 @@ int run_case(const CaseSpec& cs, std::mt19937& rng, g::Stream s, bool check_stoc
                                cs.down_wt == int(GGML_TYPE_Q6_K));
     const bool stock_q_up = (cs.up_wt == int(GGML_TYPE_Q4_K) || cs.up_wt == int(GGML_TYPE_Q8_0) ||
                              cs.up_wt == int(GGML_TYPE_Q6_K));
-    if (check_stock && stock_q_down && stock_q_up && !cs.separate_inj && (!cs.has_inject || cs.out_inj_nonnull)) {
+    if (check_stock && cs.rows <= 8 && stock_q_down && stock_q_up && !cs.separate_inj && (!cs.has_inject || cs.out_inj_nonnull)) {
         Buffer dr_st(r0), dxn_st(size_t(cs.rows) * hc_dim * 4);
         Buffer dxnq_st(k::native_q8_1_bytes(hc_dim, cs.rows));
         Buffer dlo_st(size_t(cs.rows) * hc_lr * 4);
@@ -374,6 +375,7 @@ int test_guards(g::Stream s) {
 
     Buffer wd(65536), wi(4096), wu(65536), r(65536), bo(16384), pinj(256), wn(16384);
     Buffer mix(16384), xq(4096), oinj(256), part(sc.part_floats * 4), ssg(sc.ssg_floats * 4);
+    Buffer sh_fo(1024), sg(64), moe_d(1024), moe_w(64);
 
     auto expect_false = [&](const char* what, bool res) {
         if (res) {
@@ -382,13 +384,17 @@ int test_guards(g::Stream s) {
         }
     };
 
-    // Row bounds
+    // Row bounds (rows in [1, 64]; rows > 8 slices in 8-row chunks and rejects non-null moe_combine)
     expect_false("rows=0", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
                                                r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
                                                part.as(), ssg.as(), 256, 4, 256, 0, 1e-6f, s));
-    expect_false("rows=9", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
-                                               r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
-                                               part.as(), ssg.as(), 256, 4, 256, 9, 1e-6f, s));
+    expect_false("rows=65", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
+                                                r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
+                                                part.as(), ssg.as(), 256, 4, 256, 65, 1e-6f, s));
+    const p::Q4GrMoeCombine mc{sh_fo.as(), sg.as(), moe_d.as(), moe_w.as(), 1};
+    expect_false("rows=9 with moe_combine", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
+                                                                r.as(), bo.as(), pinj.as(), wn.as(), mix.as(), nullptr,
+                                                                oinj.as(), part.as(), ssg.as(), 256, 4, 256, 9, 1e-6f, s, &mc));
     // Geometry bounds
     expect_false("hc=2", p::q4_gr_fused_read(8, wd.ptr, 0, nullptr, true, 8, wu.ptr,
                                              r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
@@ -437,6 +443,15 @@ int test_guards(g::Stream s) {
     expect_false("tg_bytes > 32KiB (ne=16384 r=1)", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
                                                                         r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
                                                                         part.as(), ssg.as(), 16384, 4, 256, 1, 1e-6f, s));
+
+    // Positive check: rows > 8 (8-row slicing, moe_combine == nullptr) succeeds and matches FP64 CPU reference.
+    std::mt19937 rng_r9(109u);
+    bad += run_case({int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, false, true, 256, 9},
+                    rng_r9, s, false);
+    bad += run_case({int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, true,  true, 256, 9},
+                    rng_r9, s, false);
+    bad += run_case({int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q8_0), false, true, true, true,  true, 256, 9},
+                    rng_r9, s, false);
 
     std::printf("guards: %d failures\n", bad);
     return bad;
@@ -844,6 +859,8 @@ int test_gr_v2_and_guards(std::mt19937& rng, g::Stream s) {
         const bool m5_unset = (p::metal_detail::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
         p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
         t.is_apple10 = true;
+        t.is_apple11 = false;
+        t.gpu_gen = 17;
         p::metal_detail::set_hw_topo_override_for_test(&t);
         if (m5_unset) {
             p::metal_detail::set_metal_autotune_override_for_test(1);
@@ -1143,6 +1160,8 @@ int test_q8_decode_v2(std::mt19937& rng, g::Stream s) {
         p::metal_detail::set_q8_decode_v2_for_test(-1, -1);
         p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
         t.is_apple10 = true;
+        t.is_apple11 = false;
+        t.gpu_gen = 17;
         p::metal_detail::set_hw_topo_override_for_test(&t);
         p::metal_detail::set_metal_autotune_override_for_test(1);
         if (!p::metal_detail::metal_q8_decode_v2_enabled()) {
@@ -1174,13 +1193,11 @@ int test_q8_decode_v2(std::mt19937& rng, g::Stream s) {
         p::metal_detail::set_hw_topo_override_for_test(nullptr);
     }
 
-    // Default fast mode when Q8_DECODE_V2 is active must be 2 (poly_mul_q8_0_fast4 <4,4>) unless env overrides.
-    if (std::getenv("STRATA_METAL_Q8_FAST_MODE") == nullptr || !*std::getenv("STRATA_METAL_Q8_FAST_MODE")) {
-        p::metal_detail::set_q8_decode_v2_for_test(1, -1);
-        if (p::metal_detail::metal_q8_fast_mode() != 2) {
-            std::printf("FAIL q8_decode_v2 default fast_mode=%d (want 2)\n", p::metal_detail::metal_q8_fast_mode());
-            ++bad;
-        }
+    // Default fast mode when Q8_DECODE_V2 is active must be 2 (poly_mul_q8_0_fast4 <4,4>).
+    p::metal_detail::set_q8_decode_v2_for_test(1, -1);
+    if (p::metal_detail::metal_q8_fast_mode() != 2) {
+        std::printf("FAIL q8_decode_v2 default fast_mode=%d (want 2)\n", p::metal_detail::metal_q8_fast_mode());
+        ++bad;
     }
 
     // Verify M5_DECODE=0 disables metal_m5_decode_enabled() even when Q8_DECODE_V2=1 is forced.
@@ -1501,12 +1518,11 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment (Apple10 defaults ON when unset)
-    const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    g::DeviceProp prop{};
-    const bool is_apple10 =
-        (g::get_device_properties(&prop, 0) == g::kSuccess && std::string_view(prop.gcnArchName) == "apple10");
-    const bool expect_en = (env != nullptr && *env) ? (std::strcmp(env, "1") == 0) : is_apple10;
+    // 0) Verify env helper matches process environment (metal_m3_system_opt_enabled() when unset)
+    const int env_tri = p::metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    const bool expect_en = (env_tri >= 0)
+        ? (env_tri != 0)
+        : p::metal_detail::metal_m3_system_opt_enabled();
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));

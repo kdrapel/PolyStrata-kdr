@@ -16,11 +16,13 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import math
 import logging
 import os
 import re
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -109,16 +111,6 @@ class ChatTemplate:
             and "enable_thinking" not in agp_head
             and "reasoning_effort" not in agp_head
         )
-        agp_tail = self.source.split("add_generation_prompt", 1)[1] if "add_generation_prompt" in self.source else ""
-        self._agp_const_tail = (
-            "add_generation_prompt" in self.source
-            and "add_generation_prompt" not in agp_tail
-            and "messages" not in agp_tail
-            and "tools" not in agp_tail
-            and "order." not in agp_tail
-            and "ns." not in agp_tail
-            and "for " not in agp_tail
-        )
         # transformers' {% generation %} (LFM2's template) marks the assistant's text for training; here it is a
         # block that always renders
         source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", self.source)
@@ -153,6 +145,8 @@ class ChatTemplate:
         messages = _filter_empty_turns(messages)
         if getattr(self, "compact_think", False):
             messages = _split_inline_think(messages)
+        if "[TOOL_CALLS]" in self.source and "[ARGS]" in self.source:
+            messages = _mistral_prepare_added_tools(messages)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -479,6 +473,16 @@ def literal_tags(controls) -> dict[str, str]:
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
 _TAG_CACHE: dict[int, tuple] = {}
+_IS_CPYTHON = sys.implementation.name == "cpython"
+_BUNDLE_SEQ = itertools.count(1)
+_BUNDLE_SEQ_LOCK = threading.Lock()
+_CHUNK_CACHE_MIN = 16384
+_CHUNK_SIZE = 65536
+_CHUNK_CACHE_MAX_ENTRIES = 128
+_CHUNK_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_CHUNK_CACHE_LOCK = threading.Lock()
+_CHUNK_CACHE: OrderedDict[tuple[int, int, str], tuple[str | None, tuple[tuple[int, int], ...], int]] = OrderedDict()
+_CHUNK_CACHE_BYTES = 0
 
 
 def _compile_tag_re(tags: dict[str, str]) -> re.Pattern:
@@ -487,57 +491,301 @@ def _compile_tag_re(tags: dict[str, str]) -> re.Pattern:
 
 
 def _compile_marks_pattern(items) -> str:
-    seq = list(items)
+    seq = list(dict.fromkeys(items))
     if not seq:
         return r"(?!)"
     if all(len(c) == 1 for c in seq):
-        return "[" + "".join(re.escape(c) for c in seq) + "]"
+        # Compress contiguous codepoints into ranges so CPython's re engine uses RANGE opcodes instead of scanning
+        # every literal per character.
+        ords = sorted(ord(c) for c in seq)
+        parts: list[str] = []
+        i = 0
+        while i < len(ords):
+            j = i
+            while j + 1 < len(ords) and ords[j + 1] == ords[j] + 1:
+                j += 1
+            if j - i >= 2:
+                parts.append(f"{re.escape(chr(ords[i]))}-{re.escape(chr(ords[j]))}")
+            elif j > i:
+                parts.append(re.escape(chr(ords[i])) + re.escape(chr(ords[j])))
+            else:
+                parts.append(re.escape(chr(ords[i])))
+            i = j + 1
+        return "[" + "".join(parts) + "]"
     return "|".join(map(re.escape, seq))
+
+
+def _can_sub_exact(tags: dict[str, str]) -> bool:
+    """True when single-pass tag_re.sub is guaranteed identical to sequential dict-order str.replace."""
+    if not tags or len(tags) > 256:
+        return False
+    keys = list(tags.keys())
+    if not all(keys):
+        return False
+    key_chars = set("".join(keys))
+    for mark in tags.values():
+        if not mark or any(c in key_chars for c in mark):
+            return False
+    for i, a in enumerate(keys):
+        la = len(a)
+        for j, b in enumerate(keys):
+            if i == j:
+                continue
+            if a in b:
+                return False
+            m = min(la, len(b)) - 1
+            for k in range(1, m + 1):
+                if a[-k:] == b[:k]:
+                    return False
+    return True
+
+
+def _str_may_have_ucs4(text: str) -> bool:
+    """O(1) conservative check: False guarantees no codepoint >= U+10000 exists in `text`."""
+    if text.isascii():
+        return False
+    if _IS_CPYTHON and type(text) is str and len(text) >= 256:
+        return sys.getsizeof(text) >= len(text) * 4
+    return True
+
+
+def _str_bytes(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    return len(text) * (4 if _str_may_have_ucs4(text) else 2)
+
+
+def _retained_str_bytes(text: str) -> int:
+    if _IS_CPYTHON and type(text) is str:
+        return sys.getsizeof(text)
+    return _str_bytes(text)
+
+
+def _chunk_cache_get_many(keys: list[tuple[int, int, str]]) -> list:
+    with _CHUNK_CACHE_LOCK:
+        out = []
+        for k in keys:
+            v = _CHUNK_CACHE.get(k)
+            if v is not None:
+                _CHUNK_CACHE.move_to_end(k)
+            out.append(v)
+        return out
+
+
+def _chunk_cache_put_many(items: list[tuple[tuple[int, int, str], str, tuple[tuple[int, int], ...]]]) -> None:
+    global _CHUNK_CACHE_BYTES
+    if not items:
+        return
+    prepared = []
+    max_item = _CHUNK_CACHE_MAX_BYTES // 4
+    for k, out_chunk, spans in items:
+        chunk = k[2]
+        same = out_chunk is chunk
+        eb = (_retained_str_bytes(chunk) + (0 if same else _retained_str_bytes(out_chunk))
+              + len(spans) * 128 + 64 + 256)
+        if eb <= max_item:
+            prepared.append((k, None if same else out_chunk, spans, eb))
+    if not prepared:
+        return
+    with _CHUNK_CACHE_LOCK:
+        for k, stored_out, spans, eb in prepared:
+            old = _CHUNK_CACHE.pop(k, None)
+            if old is not None:
+                _CHUNK_CACHE_BYTES -= old[2]
+            _CHUNK_CACHE[k] = (stored_out, spans, eb)
+            _CHUNK_CACHE_BYTES += eb
+            while len(_CHUNK_CACHE) > _CHUNK_CACHE_MAX_ENTRIES or _CHUNK_CACHE_BYTES > _CHUNK_CACHE_MAX_BYTES:
+                _, old = _CHUNK_CACHE.popitem(last=False)
+                _CHUNK_CACHE_BYTES -= old[2]
 
 
 def _tag_bundle(tags: dict[str, str]):
     key = id(tags)
+    tags_len = len(tags)
     ent = _TAG_CACHE.get(key)
-    if ent is not None and ent[0] is tags and len(ent[0]) == len(tags):
+    if ent is not None and ent[0] is tags and ent[16] == tags_len:
         return ent
     tag_re = _compile_tag_re(tags)
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}
     own_re = _compile_tag_re(own)
     marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    esc_re = re.compile(_compile_marks_pattern((PUA_ESCAPE, *marks)))
+    esc_needles = tuple(dict.fromkeys((PUA_ESCAPE, *marks)))
+    esc_all_len1 = all(len(c) == 1 for c in esc_needles)
+    esc_all_ucs4 = esc_all_len1 and all(ord(c) >= 0x10000 for c in esc_needles)
+    esc_re = re.compile(_compile_marks_pattern(esc_needles))
     mark_pat = _compile_marks_pattern(marks)
     unmark_re = re.compile(re.escape(PUA_ESCAPE) + r"(?s:.)|" + mark_pat) if marks else \
         re.compile(re.escape(PUA_ESCAPE) + r"(?s:.)")
-    ent = (tags, tag_re, own, own_re, marks, unmark_re, esc_re)
-    if len(_TAG_CACHE) > 32:
-        _TAG_CACHE.clear()
-    _TAG_CACHE[key] = ent
+    sub_exact = _can_sub_exact(tags)
+    own_sub_exact = _can_sub_exact(own)
+    max_tag_len = max((len(k) for k in tags), default=0)
+    own_max_tag_len = max((len(k) for k in own), default=0)
+    with _BUNDLE_SEQ_LOCK:
+        ent = _TAG_CACHE.get(key)
+        if ent is not None and ent[0] is tags and ent[16] == tags_len:
+            return ent
+        bundle_id = next(_BUNDLE_SEQ)
+        own_bundle_id = next(_BUNDLE_SEQ)
+        # Keep indices 0..6 unchanged: (tags, tag_re, own, own_re, marks, unmark_re, esc_re).
+        # Extra metadata: (esc_needles, esc_all_len1, esc_all_ucs4, bundle_id, sub_exact, max_tag_len,
+        #                  own_bundle_id, own_sub_exact, own_max_tag_len, tags_len).
+        ent = (tags, tag_re, own, own_re, marks, unmark_re, esc_re,
+               esc_needles, esc_all_len1, esc_all_ucs4, bundle_id, sub_exact, max_tag_len,
+               own_bundle_id, own_sub_exact, own_max_tag_len, tags_len)
+        if len(_TAG_CACHE) > 32:
+            _TAG_CACHE.clear()
+        _TAG_CACHE[key] = ent
     return ent
+
+
+def _has_esc(text: str, esc_re: re.Pattern, esc_needles: tuple[str, ...], esc_all_ucs4: bool) -> bool:
+    if not text:
+        return False
+    if esc_all_ucs4 and not _str_may_have_ucs4(text):
+        return False
+    if len(esc_needles) <= 8:
+        return any(n in text for n in esc_needles)
+    return esc_re.search(text) is not None
+
+
+def _esc_sub_char(m: re.Match) -> str:
+    return PUA_ESCAPE + m.group(0)
+
+
+def _escape_pua_cached(text: str, bundle_id: int, esc_re: re.Pattern) -> str:
+    n = len(text)
+    keys = [(bundle_id, 0, text[i:i + _CHUNK_SIZE]) for i in range(0, n, _CHUNK_SIZE)]
+    hits = _chunk_cache_get_many(keys)
+    parts: list[str] = []
+    misses = []
+    changed = False
+    for k, h in zip(keys, hits):
+        chunk = k[2]
+        if h is not None:
+            out_chunk = chunk if h[0] is None else h[0]
+        else:
+            out_chunk = chunk if esc_re.search(chunk) is None else esc_re.sub(_esc_sub_char, chunk)
+            misses.append((k, out_chunk, ()))
+        if out_chunk is not chunk:
+            changed = True
+        parts.append(out_chunk)
+    if misses:
+        _chunk_cache_put_many(misses)
+    return "".join(parts) if changed else text
+
+
+def _escape_pua_fast(text: str, esc_re: re.Pattern, esc_needles: tuple[str, ...],
+                     esc_all_len1: bool, esc_all_ucs4: bool, bundle_id: int) -> str:
+    if not text:
+        return text
+    if esc_all_ucs4 and not _str_may_have_ucs4(text):
+        return text
+    if esc_all_len1 and len(text) >= _CHUNK_CACHE_MIN:
+        return _escape_pua_cached(text, bundle_id, esc_re)
+    if not _has_esc(text, esc_re, esc_needles, esc_all_ucs4):
+        return text
+    return esc_re.sub(_esc_sub_char, text)
 
 
 def _escape_pua(text: str, esc_re: re.Pattern) -> str:
     if not text or esc_re.search(text) is None:
         return text
-    return esc_re.sub(lambda m: PUA_ESCAPE + m.group(0), text)
+    return esc_re.sub(_esc_sub_char, text)
+
+
+def _replace_tags(text: str, tags: dict[str, str], tag_re: re.Pattern, sub_exact: bool) -> str:
+    if sub_exact:
+        return tag_re.sub(lambda m: tags[m.group(0)], text)
+    for tag, mark in tags.items():
+        if tag in text:
+            text = text.replace(tag, mark)
+    return text
+
+
+def _mark_body_cached(text: str, tags: dict[str, str], tag_re: re.Pattern,
+                      bundle_id: int, max_tag_len: int) -> str:
+    n = len(text)
+    pad = max_tag_len - 1
+    keys: list[tuple[int, int, str]] = []
+    start = 0
+    while start < n:
+        end = min(start + _CHUNK_SIZE, n)
+        if end < n and pad > 0:
+            # Find a split point with no tag match anywhere in [end - 2*pad, end + pad) so chunks are independent.
+            tries = 0
+            while end < n and tries < 4:
+                m = tag_re.search(text, max(start, end - 2 * pad), min(n, end + pad))
+                if m is None:
+                    break
+                end = min(n, max(m.end() + pad, end + 4 * pad))
+                tries += 1
+            else:
+                if end < n:
+                    return text if tag_re.search(text) is None else tag_re.sub(lambda m: tags[m.group(0)], text)
+        keys.append((bundle_id, 1, text[start:end]))
+        start = end
+    hits = _chunk_cache_get_many(keys)
+    parts: list[str] = []
+    misses = []
+    changed = False
+    for k, h in zip(keys, hits):
+        chunk = k[2]
+        if h is not None:
+            out_chunk = chunk if h[0] is None else h[0]
+        else:
+            out_chunk = chunk if tag_re.search(chunk) is None else tag_re.sub(lambda m: tags[m.group(0)], chunk)
+            misses.append((k, out_chunk, ()))
+        if out_chunk is not chunk:
+            changed = True
+        parts.append(out_chunk)
+    if misses:
+        _chunk_cache_put_many(misses)
+    return "".join(parts) if changed else text
+
+
+def _mark_fast(text: str, tags: dict[str, str], tag_re: re.Pattern, esc_re: re.Pattern,
+               esc_needles: tuple[str, ...], esc_all_len1: bool, esc_all_ucs4: bool,
+               esc_bundle_id: int, tag_bundle_id: int, sub_exact: bool, max_tag_len: int) -> str:
+    if not text:
+        return text
+    text = _escape_pua_fast(text, esc_re, esc_needles, esc_all_len1, esc_all_ucs4, esc_bundle_id)
+    if sub_exact and max_tag_len >= 1 and len(text) >= _CHUNK_CACHE_MIN:
+        return _mark_body_cached(text, tags, tag_re, tag_bundle_id, max_tag_len)
+    if tag_re.search(text) is None:
+        return text
+    return _replace_tags(text, tags, tag_re, sub_exact)
 
 
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None = None,
           esc_re: re.Pattern | None = None) -> str:
     if not text:
         return text
-    if tag_re is None or esc_re is None:
-        b = _tag_bundle(tags)
-        if tag_re is None:
-            tag_re = b[1]
-        if esc_re is None:
-            esc_re = b[6]
-    text = _escape_pua(text, esc_re)
+    b = _tag_bundle(tags)
+    if tag_re is None:
+        tag_re = b[1]
+    if esc_re is None:
+        esc_re = b[6]
+    if tag_re is b[1] and esc_re is b[6]:
+        return _mark_fast(text, tags, tag_re, esc_re, b[7], b[8], b[9], b[10], b[10], b[11], b[12])
+    text = _escape_pua_fast(text, esc_re, b[7], b[8], b[9], b[10]) if esc_re is b[6] else _escape_pua(text, esc_re)
     if tag_re.search(text) is None:
         return text
-    for tag, mark in tags.items():
-        if tag in text:
-            text = text.replace(tag, mark)
-    return text
+    return _replace_tags(text, tags, tag_re, b[11] if tag_re is b[1] else False)
+
+
+def _mark_deep_fast(v, tags: dict[str, str], tag_re: re.Pattern, esc_re: re.Pattern,
+                    esc_needles: tuple[str, ...], esc_all_len1: bool, esc_all_ucs4: bool,
+                    esc_bundle_id: int, tag_bundle_id: int, sub_exact: bool, max_tag_len: int):
+    if isinstance(v, str):
+        return _mark_fast(v, tags, tag_re, esc_re, esc_needles, esc_all_len1, esc_all_ucs4,
+                          esc_bundle_id, tag_bundle_id, sub_exact, max_tag_len)
+    if isinstance(v, dict):
+        return {k: _mark_deep_fast(x, tags, tag_re, esc_re, esc_needles, esc_all_len1, esc_all_ucs4,
+                                   esc_bundle_id, tag_bundle_id, sub_exact, max_tag_len) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_mark_deep_fast(x, tags, tag_re, esc_re, esc_needles, esc_all_len1, esc_all_ucs4,
+                                  esc_bundle_id, tag_bundle_id, sub_exact, max_tag_len) for x in v]
+    return v
 
 
 def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None = None,
@@ -548,6 +796,10 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None
             tag_re = b[1]
         if esc_re is None:
             esc_re = b[6]
+    else:
+        b = _tag_bundle(tags)
+    if tag_re is b[1] and esc_re is b[6]:
+        return _mark_deep_fast(v, tags, tag_re, esc_re, b[7], b[8], b[9], b[10], b[10], b[11], b[12])
     if isinstance(v, str):
         return _mark(v, tags, tag_re, esc_re)
     if isinstance(v, dict):
@@ -557,14 +809,26 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None
     return v
 
 
+def _has_tag_fast(v, tag_re: re.Pattern, esc_re: re.Pattern,
+                  esc_needles: tuple[str, ...], esc_all_ucs4: bool) -> bool:
+    if isinstance(v, str):
+        return tag_re.search(v) is not None or _has_esc(v, esc_re, esc_needles, esc_all_ucs4)
+    if isinstance(v, dict):
+        return any(_has_tag_fast(x, tag_re, esc_re, esc_needles, esc_all_ucs4) for x in v.values())
+    if isinstance(v, list):
+        return any(_has_tag_fast(x, tag_re, esc_re, esc_needles, esc_all_ucs4) for x in v)
+    return False
+
+
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None = None,
              esc_re: re.Pattern | None = None) -> bool:
-    if tag_re is None or esc_re is None:
-        b = _tag_bundle(tags)
-        if tag_re is None:
-            tag_re = b[1]
-        if esc_re is None:
-            esc_re = b[6]
+    b = _tag_bundle(tags)
+    if tag_re is None:
+        tag_re = b[1]
+    if esc_re is None:
+        esc_re = b[6]
+    if esc_re is b[6]:
+        return _has_tag_fast(v, tag_re, esc_re, b[7], b[9])
     if isinstance(v, str):
         return tag_re.search(v) is not None or esc_re.search(v) is not None
     if isinstance(v, dict):
@@ -628,8 +892,12 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     inline) keeps that one block as the model's markers, as before.
     `keep_tool_wrap`: keep outer `<tool_response>...</tool_response>` on user turns (Qwen3.5/3.6/3.8); False on Qwen4,
     which uses `<|im_start|>tool\\n` turns instead so user `<tool_response>` must stay plain text."""
-    _, tag_re, own, own_re, _, _, esc_re = _tag_bundle(tags)
-    if not _has_tag(messages, tags, tag_re, esc_re) and not _has_tag(tools, tags, tag_re, esc_re):
+    b = _tag_bundle(tags)
+    _, tag_re, own, own_re, _, _, esc_re = b[:7]
+    esc_needles, esc_all_len1, esc_all_ucs4, bundle_id, sub_exact, max_tag_len = b[7:13]
+    own_bundle_id, own_sub_exact, own_max_tag_len = b[13:16]
+    if (not _has_tag_fast(messages, tag_re, esc_re, esc_needles, esc_all_ucs4)
+            and not _has_tag_fast(tools, tag_re, esc_re, esc_needles, esc_all_ucs4)):
         return messages, tools, False
     if keep_tool_wrap is None:
         keep_tool_wrap = (_FAMILY != "qwen4")
@@ -638,10 +906,14 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
         m = dict(m)
         content = m.get("content")
         is_asst = m.get("role") == "assistant"
-        mine, mine_re = (own, own_re) if is_asst else (tags, tag_re)
+        if is_asst:
+            mine, mine_re, mine_id, mine_sub, mine_max = own, own_re, own_bundle_id, own_sub_exact, own_max_tag_len
+        else:
+            mine, mine_re, mine_id, mine_sub, mine_max = tags, tag_re, bundle_id, sub_exact, max_tag_len
         for k, v in m.items():
             if k != "role":
-                m[k] = _mark_deep(v, mine, mine_re, esc_re)
+                m[k] = _mark_deep_fast(v, mine, mine_re, esc_re, esc_needles, esc_all_len1, esc_all_ucs4,
+                                       bundle_id, mine_id, mine_sub, mine_max)
         if keep_tool_wrap and m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags, tag_re, esc_re)
             if kept is not None:
@@ -649,16 +921,127 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
         if is_asst and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (_escape_pua(content[:i], esc_re) + _mark(content[i:j], mine, mine_re, esc_re) + "</think>" +
-                            _mark(content[j + len("</think>"):], mine, mine_re, esc_re))
+            m["content"] = (
+                _escape_pua_fast(content[:i], esc_re, esc_needles, esc_all_len1, esc_all_ucs4, bundle_id)
+                + _mark_fast(content[i:j], mine, mine_re, esc_re, esc_needles, esc_all_len1, esc_all_ucs4,
+                             bundle_id, mine_id, mine_sub, mine_max)
+                + "</think>"
+                + _mark_fast(content[j + len("</think>"):], mine, mine_re, esc_re, esc_needles, esc_all_len1,
+                             esc_all_ucs4, bundle_id, mine_id, mine_sub, mine_max)
+            )
         out.append(m)
-    return out, _mark_deep(tools, tags, tag_re, esc_re), True
+    return (out,
+            _mark_deep_fast(tools, tags, tag_re, esc_re, esc_needles, esc_all_len1, esc_all_ucs4,
+                            bundle_id, bundle_id, sub_exact, max_tag_len),
+            True)
+
+
+def _unmark_single_char(text: str, marks: dict[str, str], esc_re: re.Pattern) -> tuple[str, list[tuple[int, int]]]:
+    m = esc_re.search(text)
+    if m is None:
+        return text, []
+    out: list[str] = []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    n = 0
+    text_len = len(text)
+    while m is not None:
+        start = m.start()
+        if start > pos:
+            out.append(text[pos:start])
+            n += start - pos
+        tok = m.group(0)
+        if tok == PUA_ESCAPE:
+            end = m.end()
+            if end < text_len:
+                out.append(text[end])
+                n += 1
+                pos = end + 1
+            else:
+                # Match unmark_re: trailing PUA_ESCAPE stays literal unless it is itself a mark key, in which
+                # case the original `tok.startswith(PUA_ESCAPE)` branch emits tok[1:] == "" with no span.
+                if tok not in marks:
+                    out.append(tok)
+                    n += len(tok)
+                pos = end
+                break
+        else:
+            tag = marks[tok]
+            out.append(tag)
+            spans.append((n, n + len(tag)))
+            n += len(tag)
+            pos = m.end()
+        m = esc_re.search(text, pos)
+    if pos < text_len:
+        out.append(text[pos:])
+    return "".join(out), spans
+
+
+def _unmark_cached(prompt: str, bundle_id: int, marks: dict[str, str],
+                   esc_re: re.Pattern) -> tuple[str, list[tuple[int, int]]]:
+    n = len(prompt)
+    keys: list[tuple[int, int, str]] = []
+    start = 0
+    while start < n:
+        end = min(start + _CHUNK_SIZE, n)
+        if end < n:
+            # An odd trailing run of PUA_ESCAPE consumes prompt[end]; extend by 1 so chunks stay independent.
+            k = 0
+            while end - 1 - k >= start and prompt[end - 1 - k] == PUA_ESCAPE:
+                k += 1
+            if k & 1:
+                end += 1
+        keys.append((bundle_id, 2, prompt[start:end]))
+        start = end
+    hits = _chunk_cache_get_many(keys)
+    parts: list[str] = []
+    spans: list[tuple[int, int]] = []
+    misses = []
+    changed = False
+    off = 0
+    for k, h in zip(keys, hits):
+        chunk = k[2]
+        if h is not None:
+            out_chunk = chunk if h[0] is None else h[0]
+            local_spans = h[1]
+        else:
+            out_chunk, raw_spans = _unmark_single_char(chunk, marks, esc_re)
+            local_spans = tuple(raw_spans)
+            misses.append((k, out_chunk, local_spans))
+        if out_chunk is not chunk:
+            changed = True
+        if local_spans:
+            if off:
+                spans.extend((a + off, b + off) for a, b in local_spans)
+            else:
+                spans.extend(local_spans)
+        parts.append(out_chunk)
+        off += len(out_chunk)
+    if misses:
+        _chunk_cache_put_many(misses)
+    if not changed and not spans:
+        return prompt, []
+    return ("".join(parts) if changed else prompt), spans
 
 
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    _, _, _, _, marks, unmark_re, _ = _tag_bundle(tags)
+    if not prompt:
+        return prompt, []
+    b = _tag_bundle(tags)
+    _, _, _, _, marks, unmark_re, esc_re = b[:7]
+    esc_needles, esc_all_len1, esc_all_ucs4, bundle_id = b[7:11]
+    if esc_all_ucs4 and not _str_may_have_ucs4(prompt):
+        return prompt, []
+    if esc_all_len1:
+        if len(prompt) >= _CHUNK_CACHE_MIN:
+            return _unmark_cached(prompt, bundle_id, marks, esc_re)
+        if not _has_esc(prompt, esc_re, esc_needles, esc_all_ucs4):
+            return prompt, []
+        return _unmark_single_char(prompt, marks, esc_re)
+    if not _has_esc(prompt, esc_re, esc_needles, esc_all_ucs4):
+        return prompt, []
     out, spans, pos, n = [], [], 0, 0
     for m in unmark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
@@ -1047,6 +1430,19 @@ def _tool_additions(req: dict) -> list[dict]:
     return out
 
 
+def _collect_tool_references(content, deferred: dict) -> list[dict]:
+    """The deferred tool dicts a tool_result's tool_reference blocks load, in order, each name once."""
+    if not isinstance(content, list) or not deferred:
+        return []
+    out, seen = [], set()
+    for part in content:
+        name = part.get("tool_name") if isinstance(part, dict) and part.get("type") == "tool_reference" else None
+        if isinstance(name, str) and name in deferred and name not in seen:
+            seen.add(name)
+            out.append(deferred[name])
+    return out
+
+
 def _tool_references(content, deferred: dict):
     """A tool_result's tool_reference blocks (a tool search's results) -> the referenced deferred tools' definitions,
     in the form the prompt lists tools: the model sees a tool where it was loaded, and the prompt's start (its tool
@@ -1089,7 +1485,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, added_tools = [], [], [], [], []
         for j, block in enumerate(content or []):
             if not isinstance(block, dict):       # a non-object block is skipped leniently, as _text_of / _check_parts
                 continue                          # do on OpenAI; it used to raise AttributeError here (a generic 400)
@@ -1113,8 +1509,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                                  "without a tool definition" if d is None else f"in a {m.get('role')} message")
                 elif d["name"] not in shown:
                     shown.add(d["name"])
-                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs[d["name"]]), ensure_ascii=False) +
-                             "\n</tools>")
+                    tdef = _anthropic_tool(callable_defs[d["name"]])
+                    added_tools.append(tdef)
+                    added = "<tools>\n" + json.dumps(tdef, ensure_ascii=False) + "\n</tools>"
                     text.append(added)
                     parts.append({"type": "text", "text": added})
             elif kind == "tool_use":
@@ -1124,11 +1521,16 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                raw_content = block.get("content")
+                refs = _collect_tool_references(raw_content, deferred)
+                tmsg = {"role": "tool", "content": _parts_of(_check_parts(
+                    _tool_references(raw_content, deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id"),
-                                 **({"tool_call_id": block["tool_use_id"]} if block.get("tool_use_id") else {})})
+                        "_call_id": block.get("tool_use_id"),
+                        **({"tool_call_id": block["tool_use_id"]} if block.get("tool_use_id") else {})}
+                if refs:
+                    tmsg["added_tools"] = refs
+                messages.append(tmsg)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -1136,6 +1538,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
+            if added_tools:
+                out["added_tools"] = added_tools
             messages.append(out)
     # A client may send results in the order its tools finished (Claude Code does for parallel calls)
     _order_chat_tool_results(messages)
@@ -1641,6 +2045,39 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
                     or (names is not None and _stub_follows(after) is None):
                 return at if final else -2
         at = nxt(at + 1)
+    if final and names is not None:
+        # upstream #10203 (recover): no `</parameter>` closer at all — end the value at the next declared, not yet set
+        # parameter's `<parameter=NAME>` opener (outside quoted calls), or end the last value at the call's own
+        # `</function>` / `</tool_call>` when nothing or the next call follows.
+        if names:
+            k = text.find(PARAM_START)
+            while k >= 0:
+                if len(_QUOTED_OPEN.findall(text, 0, k)) <= text.count(FUNC_END, 0, k):
+                    gt = text.find(">", k + len(PARAM_START))
+                    nl = text.find("\n", k + len(PARAM_START))
+                    if gt >= 0 and (nl < 0 or gt < nl):
+                        if param_name(text[k + len(PARAM_START):gt], names) in names:
+                            return k
+                k = text.find(PARAM_START, k + 1)
+        pos = 0
+        while True:
+            fa = text.find(FUNC_END, pos)
+            ca = text.find(CALL_END, pos)
+            if fa < 0 and ca < 0:
+                break
+            k = fa if ca < 0 or (0 <= fa < ca) else ca
+            if len(_QUOTED_OPEN.findall(text, 0, k)) <= text.count(FUNC_END, 0, k):
+                after = text[k:]
+                m = _CLOSE_SEQ_RE.match(after)
+                if m:
+                    rest = after[m.end():].lstrip()
+                    if not rest or rest.startswith(CALL_START):
+                        return k
+                elif after.startswith(FUNC_END):
+                    rest = after[len(FUNC_END):].lstrip()
+                    if not rest or rest.startswith((CALL_START, FUNC_START)):
+                        return k
+            pos = k + 1
     return -1
 
 
@@ -2976,6 +3413,21 @@ class OutputParser:
         inline code (`_in_code`)."""
         return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
 
+    def _inline_call_opener_ok(self) -> bool:
+        """upstream #10174: in reasoning outside code, also accept a `<tool_call>` glued directly (zero intervening
+        whitespace) after sentence-ending punctuation (`:`, `.`, `!`, `?`) or a closing tag (`</actokens>`), while
+        keeping mid-sentence prose mentions (`I could run <tool_call>`, `Plan: <tool_call>`, `> <tool_call>`) as text."""
+        if self._opener_ok():
+            return True
+        if self._in_code():
+            return False
+        line = self.line
+        if not line:
+            return False
+        if line[-1] in ":.!?":
+            return True
+        return bool(re.search(r"</[A-Za-z_][A-Za-z0-9_]*>$", line))
+
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
         return (self._prev_blank or self._indented) and self.line.startswith(("    ", "\t"))
@@ -3004,6 +3456,14 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after:
+            # upstream #10195: a call glued to the tag after the last code span of the reasoning (`...code;` + tag + `<tool_call>`)
+            # is the real end of the thinking, not a quote of the tag: the closing backtick does not open a quotation of it.
+            # A partial opener is held until the next characters show whether it is a call.
+            if after.startswith(CALL_START):
+                return False
+            if len(after) < len(CALL_START) and CALL_START.startswith(after):
+                return None
         if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
             # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
@@ -3634,7 +4094,7 @@ class OutputParser:
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if self._opener_ok():
+                    if self._inline_call_opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
@@ -4135,7 +4595,8 @@ class JsonOutputParser(OutputParser):
 
 
 INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
-INK_KINDS = {"<|content_thinking|>": "reasoning", "<|content_text|>": "content", "<|content_invoke_tool_json|>": "call"}
+INK_TOOL_JSON = "<|content_invoke_tool_json|>"
+INK_KINDS = {"<|content_thinking|>": "reasoning", "<|content_text|>": "content", INK_TOOL_JSON: "call"}
 INK_HEADER_MAX = 512     # a header is the tool's name at most: past this it is not one, and the text goes out as written
 INK_TEXT_OPEN = INK_MSG + "<|content_text|>"     # what a prompt ends with so that the reply is text at once
 
@@ -4284,9 +4745,12 @@ class InklingOutputParser(OutputParser):
                 if s.startswith(INK_MSG):
                     self.ink, self.mode, self.header = s[len(INK_MSG):], "header", ""
                     continue
-                at = min((i for i in (s.find(INK_MSG), s.find(INK_STOP)) if i >= 0), default=-1)
+                if s.startswith(INK_TOOL_JSON):
+                    self.ink, self.mode, self.header = s[len(INK_TOOL_JSON):], "call", ""
+                    continue
+                at = min((i for i in (s.find(INK_MSG), s.find(INK_STOP), s.find(INK_TOOL_JSON)) if i >= 0), default=-1)
                 text = s if at < 0 else s[:at]
-                hold = 0 if final or at >= 0 else _held_tail(text, (INK_MSG, INK_STOP))
+                hold = 0 if final or at >= 0 else _held_tail(text, (INK_MSG, INK_STOP, INK_TOOL_JSON))
                 text = text[:len(text) - hold]
                 if text.strip():                 # written outside a block: the answer's text
                     out.append(Event("content", text))
@@ -4326,9 +4790,15 @@ class InklingOutputParser(OutputParser):
                     out.append(Event("content", s))
                     self.ink = ""
                 return out
-            # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out)
-            ends = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
-            end = min(ends) if ends else None
+            # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out).
+            # upstream #10163: if the model omits both <|end_message|> and <|message_model|> between reasoning and a tool
+            # call, stop the reasoning block right before <|content_invoke_tool_json|> so the call still parses.
+            end_cands = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
+            if self.mode == "reasoning":
+                tj = s.find(INK_TOOL_JSON)
+                if tj >= 0:
+                    end_cands.append((tj, 0))
+            end = min(end_cands) if end_cands else None
             if self.mode == "call":
                 # a call's JSON can hold the tags' text in a string ("print('<|end_message|>')"): its end is the
                 # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
@@ -4342,7 +4812,8 @@ class InklingOutputParser(OutputParser):
                 out += self._call(body.strip())
             else:
                 text = s if end is None else s[:end[0]]
-                hold = 0 if final or end is not None else _held_tail(text, (INK_END, INK_MSG))
+                hold_tags = (INK_END, INK_MSG, INK_TOOL_JSON) if self.mode == "reasoning" else (INK_END, INK_MSG)
+                hold = 0 if final or end is not None else _held_tail(text, hold_tags)
                 text = text[:len(text) - hold]
                 if text:
                     out.append(Event(self.mode, text))
@@ -4379,10 +4850,110 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+def _mistral_prepare_added_tools(messages):
+    """For the Mistral 5 Nano template: late-loaded tools (`added_tools` on a system, tool or user message, from
+    Claude Code's tool search or tool_addition) are emitted inline as `[AVAILABLE_TOOLS]` at that turn, not as
+    Qwen `<tools>` text (which the model reads as plain text).  The `<tools>` wrapper is replaced with a short
+    confirmation or dropped; the prompt's leading tool list stays unchanged, so the prefix cache is kept."""
+    out, changed = [], False
+    for m in messages:
+        added = m.get("added_tools") if isinstance(m, dict) else None
+        if not added:
+            out.append(m)
+            continue
+        changed = True
+        repls, wrapped = [], []
+        for t in added:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if isinstance(t.get("function"), dict) else None
+            name = (fn or t).get("name", "")
+            raw = "<tools>\n" + json.dumps(t, ensure_ascii=False) + "\n</tools>"
+            rep = "" if m.get("role") == "system" else (f"Loaded tool: {name}." if name else "")
+            repls.append((raw, rep))
+            wrapped.append(t if fn else {"type": "function", "function": t})
+        content = m.get("content")
+        if isinstance(content, str):
+            for raw, rep in repls:
+                content = content.replace(raw, rep)
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    txt = part["text"]
+                    for raw, rep in repls:
+                        txt = txt.replace(raw, rep)
+                    if txt or m.get("role") != "system":
+                        parts.append({**part, "text": txt})
+                else:
+                    parts.append(part)
+            content = parts
+        out.append({**m, "content": content, "added_tools": wrapped})
+    return out if changed else messages
+
+
 MISTRAL_THINK_OPEN = "[THINK]"
 MISTRAL_THINK_END = "[/THINK]"
 MISTRAL_TOOL_CALLS = "[TOOL_CALLS]"
 MISTRAL_ARGS = "[ARGS]"
+
+
+def _mistral_json_object(s: str, tags=(MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)):
+    """The arguments of a call: `s` starts (after whitespace) with `{`.  Returns (end, fixed, cut):
+      * (-2, None, -1)   not a JSON object, or a closer has no opener of its kind;
+      * (-1, None, -1)   still open;
+      * (-3, None, k)    still open when a next tag starts outside a string, at index k: only this call is text and
+                         what follows is read as usual;
+      * (end, None, -1)  closed as written, `end` just past the closing `}`;
+      * (end, fixed, -1) closed after a repair (missing `]` before `}`, or `]` where an object was open): the model
+                         wrote `}]}` for `]}]}` (Mistral 5 Nano Preview does this now and then); only the brackets of
+                         the other kind on top of the stack are closed directly before the closer it wrote.
+    """
+    i = 0
+    while i < len(s) and s[i].isspace():
+        i += 1
+    if i >= len(s):
+        return -1, None, -1
+    if s[i] != "{":
+        return -2, None, -1
+    stack = []
+    inserts = []
+    in_str = esc = False
+    pair = {"}": "{", "]": "["}
+    close = {"{": "}", "[": "]"}
+    for k in range(i, len(s)):
+        c = s[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "{[":
+            if c == "[" and any(s.startswith(t, k) for t in tags):
+                return -3, None, k
+            stack.append(c)
+        elif c in "}]":
+            if pair[c] not in stack:
+                return -2, None, -1
+            while stack[-1] != pair[c]:
+                inserts.append((k, close[stack.pop()]))
+            stack.pop()
+            if not stack:
+                if not inserts:
+                    return k + 1, None, -1
+                fixed = []
+                last = i
+                for at, ch in inserts:
+                    fixed.append(s[last:at] + ch)
+                    last = at
+                fixed.append(s[last:k + 1])
+                return k + 1, "".join(fixed), -1
+    return -1, None, -1
 
 
 def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
@@ -4559,17 +5130,53 @@ class MistralOutputParser(OutputParser):
                     break
                 stripped = s.lstrip()
                 ws = len(s) - len(stripped)
-                try:
-                    value, end = json.JSONDecoder().raw_decode(stripped)
-                except ValueError:
+                if not stripped:
+                    if final:
+                        out.append(Event("content", self._call_text()))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                end, fixed, cut = _mistral_json_object(stripped)
+                if end == -3:
+                    # The next call (or thinking block) began before this call's JSON closed: only this call is
+                    # text; what follows is parsed as usual.
+                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:cut]))
+                    self.buf = s[cut:]
+                    self._mode = "content"
+                    continue
+                if end == -2:
+                    # Not a JSON object, or a closer with no opener: this call is text; keep a following tag so
+                    # later calls in the same reply still run.
+                    tags = (MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)
+                    hits = [(stripped.find(t), t) for t in tags if stripped.find(t) >= 0]
+                    if hits:
+                        at = min(hits)[0]
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS +
+                                         s[:ws + at]))
+                        self.buf = s[ws + at:]
+                    else:
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                        self.buf = ""
+                    self._mode = "content"
+                    continue
+                if end == -1:
                     if final:
                         out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
                         self.buf = ""
                         self._mode = "content"
                     break
                 raw = stripped[:end]
+                args_text = fixed if fixed is not None else raw
                 self.buf = stripped[end:]
-                self._finish_call(value, raw, out)
+                try:
+                    value = json.loads(args_text)
+                except ValueError:
+                    value = None
+                if not isinstance(value, dict):
+                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + raw))
+                    self._mode = "content"
+                    continue
+                self._finish_call(value, args_text, out)
                 self._mode = "content"
                 continue
         self.buf = self.buf if self._mode in ("name", "json", "reasoning") or self.buf else ""

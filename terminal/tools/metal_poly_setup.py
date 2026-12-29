@@ -9,11 +9,12 @@ from strata_control import user_args
 from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
-Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
+QWEN4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
+Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "inkling"}) | QWEN4_FAMILIES
 Q4_FAMILIES = frozenset({"inkling"})
-NVFP4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
-BASINKV_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
-GDN_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel"})
+NVFP4_FAMILIES = QWEN4_FAMILIES
+BASINKV_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel", "clover"}) | QWEN4_FAMILIES
+GDN_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel"}) | QWEN4_FAMILIES
 POLY_PROFILES = ("lossless", "fast", "off")
 _BOOL_FLAGS = frozenset({
     "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
@@ -71,7 +72,7 @@ def validate(a, poly_families):
         )
     kv = normalize_poly_kv(getattr(a, "poly_kv", None))
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
-        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (Qwen4) or inkling")
+        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift) or inkling")
     if kv == "q4_0" and a.family not in Q4_FAMILIES:
         raise ValueError("--poly-kv q4_0 requires inkling")
     if kv == "nvfp4" and a.family not in NVFP4_FAMILIES:
@@ -426,8 +427,8 @@ def recommend_linger_tier(ram_gb: float) -> dict:
     """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
 
     All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
-    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 384 MiB, conv cache 512 MiB, fp16 snapshots)
-    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
+    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot native NVFP4 KV (--kv nvfp4, conv cache 512 MiB, fp16 snapshots)
+    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot native NVFP4 KV (--kv nvfp4, conv cache 1024 MiB, fp16 snapshots)
     - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
     - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
     """
@@ -449,7 +450,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "conversation_cache_mib": 8192,
             "min_free_mib": 2560,
             "swap_adaptive": False,
-            "effort_position": "end",
+            "effort_position": "start",
             "reasoning_budget_tokens": 0,
         }
     if ram >= 48.0:
@@ -469,7 +470,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "conversation_cache_mib": 2048,
             "min_free_mib": 2560,
             "swap_adaptive": False,
-            "effort_position": "end",
+            "effort_position": "start",
             "reasoning_budget_tokens": 0,
         }
     if ram > 18.0:
@@ -480,16 +481,16 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "parallel": 2,
             "max_active_decode": 2,
             "decode_quantum": 8,
-            "kv": "basinkv",
+            "kv": "nvfp4",
             "kv_whole": False,
-            "basinkv_pool_mib": 512 if ram <= 24.0 else 768,
+            "basinkv_pool_mib": None,
             "lossless": False,
             "snap_dtype": "fp16",
             "shared_prefix_mib": 512,
             "conversation_cache_mib": 1024,
             "min_free_mib": default_min_free_mib(ram) or 2560,
             "swap_adaptive": ram <= 24.0,
-            "effort_position": "end",
+            "effort_position": "start",
             "reasoning_budget_tokens": 0,
         }
     return {
@@ -499,16 +500,16 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "parallel": 2,
         "max_active_decode": 2,
         "decode_quantum": 8,
-        "kv": "basinkv",
+        "kv": "nvfp4",
         "kv_whole": False,
-        "basinkv_pool_mib": 384,
+        "basinkv_pool_mib": None,
         "lossless": False,
         "snap_dtype": "fp16",
         "shared_prefix_mib": 512,
         "conversation_cache_mib": 512,
         "min_free_mib": default_min_free_mib(ram) or 2560,
         "swap_adaptive": True,
-        "effort_position": "end",
+        "effort_position": "start",
         "reasoning_budget_tokens": 0,
     }
 
@@ -536,10 +537,10 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     spec = model_spec or {}
     est = estimate or {}
     header_has_ple = any(t.name == "per_layer_token_embd.weight" for h in (headers or ()) for t in getattr(h, "tensors", ()))
-    has_ple = bool(est.get("has_ple")) or header_has_ple or float(spec.get("ple_gb") or 0.0) > 0.0 or family == "qwen4"
+    has_ple = bool(est.get("has_ple")) or header_has_ple or float(spec.get("ple_gb") or 0.0) > 0.0 or family in QWEN4_FAMILIES
     ple_gb = float(spec.get("ple_gb") or 0.0)
-    if ple_gb <= 0.0 and (est.get("has_ple") or header_has_ple) and family == "qwen4":
-        ple_gb = 11.52
+    if ple_gb <= 0.0 and (est.get("has_ple") or header_has_ple) and family in QWEN4_FAMILIES:
+        ple_gb = 21.76 if family in ("qwen4-gsq", "qwen4-gsq-swift") else 11.52
     if "arena_gb" in spec and "dense_gb" in spec:
         active_weights_gb = float(spec["arena_gb"]) + float(spec["dense_gb"])
     elif "download_gb" in spec:
@@ -554,7 +555,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     if isinstance(kv_max_bytes, (int, float)) and kv_max_bytes > 0:
         scale = (544.0 / 1024.0) if est.get("kv_format") == "fp16" else 1.0
         kv_q8_max_gb = (float(kv_max_bytes) * scale) / (1 << 30)
-    elif family in Q8_FAMILIES or family in BASINKV_FAMILIES:
+    elif family in Q8_FAMILIES or family in BASINKV_FAMILIES or family in NVFP4_FAMILIES:
         kv_q8_max_gb = (11.0 * 544.0 * context * slots) / 1e9
     else:
         kv_q8_max_gb = 0.0
@@ -595,19 +596,13 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--conversation-cache-min-free-mib", str(min_free)]
         reasons.append(f"{ram_gb:g} GB unified memory: proportional host RAM floor {min_free} MiB")
 
-    if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+    if family in QWEN4_FAMILIES and 0.0 < ram_gb <= 24.0:
         args += ["--conversation-cache-mib", "1024"]
         reasons.append("conversation KV cache (1024 MiB, bounded by host RAM floor) survives interleaved requests")
-        cfg_updates["effort_position"] = "end"
-        reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
-                       "server answer_room handles dynamic thinking room unless an explicit budget is set")
     elif regime == "all_cached" and ram_gb >= 48.0:
         conv_mib = 8192 if ram_gb >= 96.0 else 2048
         args += ["--conversation-cache-mib", str(conv_mib)]
         reasons.append(f"all_cached >=48 GB: conversation KV cache ({conv_mib} MiB) keeps multi-turn sessions hot")
-        if family == "qwen4":
-            cfg_updates["effort_position"] = "end"
-            reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes")
 
     if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
         args.append("--ple-direct")
@@ -615,12 +610,18 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
 
     kv_tight = (gpu_budget_gb > 0.0 and active_weights_gb > 0.0
                 and kv_q8_max_gb > max(0.5, gpu_budget_gb - active_weights_gb - 1.5))
-    use_basinkv = (family in BASINKV_FAMILIES) and (
+    want_sparse_kv = (
         (regime == "partial_cache" and (context >= 32768 or parallel >= 2))
         or (regime == "tight_fit" and parallel >= 2 and context >= 32768)
         or (regime == "all_cached" and kv_tight and context >= 65536)
     )
-    if use_basinkv and ram_gb > 0.0:
+    nvfp4_ok = (family in NVFP4_FAMILIES) and (not headers or kv_header_error(headers, "nvfp4") is None)
+    use_nvfp4 = nvfp4_ok and want_sparse_kv and ram_gb > 0.0
+    use_basinkv = (family in BASINKV_FAMILIES) and want_sparse_kv and not use_nvfp4
+    if use_nvfp4:
+        args += ["--kv", "nvfp4"]
+        reasons.append(f"native NVFP4 KV cache (576 B/cell, -47% vs Q8_0) for Qwen4 {regime} long/batch workload")
+    elif use_basinkv and ram_gb > 0.0:
         if ram_gb <= 18.0:
             pool_mib = 384 if parallel <= 2 else 480
         elif ram_gb <= 24.0:
@@ -636,7 +637,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--kv", "q8_0"]
         reasons.append("Q8_0 KV cache halves attention memory footprint")
 
-    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv:
+    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv and not use_nvfp4:
         args.append("--kv-whole")
         reasons.append("all_cached >=48 GB: --kv-whole pre-allocates KV in VRAM to preserve Metal ICB graph capture")
 
@@ -651,7 +652,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--defer-rank", "0"]
         reasons.append("async cold-expert deferral overlaps CPU experts with Metal GPU execution")
 
-    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384 or (family == "qwen4" and ram_gb <= 24.0)):
+    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384 or (family in QWEN4_FAMILIES and ram_gb <= 24.0)):
         if ram_gb <= 16.0:
             sp_mib = 1024 if parallel >= 2 else 512
         elif ram_gb <= 24.0:
@@ -664,7 +665,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         reasons.append(f"shared-prefix KV cache ({sp_mib} MiB)")
 
     has_cache_snap = _has_flag(args, "--shared-prefix-mib") or _has_flag(args, "--conversation-cache-mib")
-    if family == "qwen4" and (
+    if family in QWEN4_FAMILIES and (
         (0.0 < ram_gb <= 24.0 and has_cache_snap)
         or (parallel >= 2 and draft and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0))
     ):
@@ -676,11 +677,11 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         reasons.append("auto active-decode slot cap avoids memory thrash under high concurrency")
 
     if profile == "fast" and regime in ("partial_cache", "tight_fit"):
-        if family == "qwen4" and regime == "partial_cache":
+        if family in QWEN4_FAMILIES and regime == "partial_cache":
             args += ["--dense-requant", "q4_k"]
             reasons.append("fast profile: Q4_K dense requant frees VRAM for additional hot experts")
         if family in GDN_FAMILIES:
-            if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+            if family in QWEN4_FAMILIES and 0.0 < ram_gb <= 24.0:
                 if parallel <= 1:
                     args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2",
                              "--skip-weight", "0.06", "--tail-renorm",
@@ -850,7 +851,7 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         _has_flag(existing, "--shared-prefix-dir") or _has_flag(user_preserved, "--shared-prefix-dir")
         or bool(cfg.get("shared_prefix_dir")) or bool(old.get("shared_prefix_dir"))
     )
-    if (auto_added_sp_mib and family == "qwen4" and 0.0 < ram_gb <= 24.0
+    if (auto_added_sp_mib and family in QWEN4_FAMILIES and 0.0 < ram_gb <= 24.0
             and not has_sp_dir and isinstance(cfg.get("tokenizer"), str) and cfg["tokenizer"].strip()):
         sp_dir = str(Path(cfg["tokenizer"]).parent / "shared-prefix")
         existing += ["--shared-prefix-dir", sp_dir]

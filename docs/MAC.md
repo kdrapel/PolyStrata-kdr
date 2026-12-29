@@ -65,8 +65,9 @@ The engine uses the shared PolyStrata architecture code, expert cache, CPU exper
 speculative decoding. It speaks the existing server protocol; OpenAI and Anthropic APIs and the web app remain
 in `serve/server.py`. `--parallel`, `--conversation-cache-mib` and `--vram-reserve-mib` can be written by setup.
 `--vision yes` builds the picture reader, PolyStrata's own vision tower with Metal kernels (no llama.cpp in it),
-and uses the family's projector. It reads Qwen3.6's, Gemma 4's and MiniCPM-V 4.7's pictures on the GPU
-([Local validation](#local-validation) has what was measured). GLM uses native KDA,
+and uses the family's projector. It reads Qwen3.6's, Qwen4's (`qwen4`, `qwen4-gsq`, `qwen4-gsq-swift`), Gemma 4's and
+MiniCPM-V 4.7's pictures on the GPU ([Local validation](#local-validation) and [docs/models/qwen4.md](models/qwen4.md)
+have what was measured). GLM uses native KDA,
 hyper-connections and sparse latent attention. DeepSeek uses native compression, indexer and attention kernels.
 
 The native implementation is in `engine/metal/src/poly/`. It covers floating-point projections, quantized GGUF
@@ -133,7 +134,8 @@ Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization fla
 - Automatic KV selection uses Q8 when the model is Qwen35MoE with compatible head geometry,
   otherwise FP16. `--poly-kv q8_0` explicitly selects Q8; `--poly-kv fp16` selects FP16.
   Direct engine launches use `--kv` for these overrides.
-  Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`, and for `qwen4` (Qwen4-35B-A3B).
+  Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`, and for `qwen4` (`qwen4`,
+  `qwen4-gsq`, `qwen4-gsq-swift`).
   Other architectures reject Q8 rather than silently substituting a format.
 
 Setup uses explicit command-line choices first, then saved explicit settings, then these defaults.
@@ -171,8 +173,8 @@ What `--mode linger` picks:
 
 | Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
 | --- | --- | --- | --- | --- |
-| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 384 MiB), fp16 snapshots | on |
-| 19 to 47 GB | 32,768 | 2 | BasinKV with QSA (pool 512 MiB at 24 GB or less, else 768), fp16 snapshots | on |
+| 18 GB or less | 24,576 | 2 | NVFP4 KV (`--kv nvfp4`), fp16 snapshots | on |
+| 19 to 47 GB | 32,768 | 2 | NVFP4 KV (`--kv nvfp4`), fp16 snapshots | on |
 | 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 | 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 
@@ -205,7 +207,8 @@ memory keep the 2560 MiB default. Set `--conversation-cache-min-free-mib N` to o
 Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
 `--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
 `--force-fast` (the speed-ups on 48 GB and more too), `--dflash2 PATH` (the DFlash2 drafter; one slot unless `--batch`
-is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly` or `POLYSTRATA_VISION_BIN`),
+is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly`, `engine/build-vision/bin/strata-vision`,
+or `POLYSTRATA_VISION_BIN`; optional `--vision-tokens N`, `--vision-cpu`, `--vision-fast-warmup`),
 `--snap-dtype`, `--conv-cache-mib`, `--shared-prefix-mib`, `--reasoning-budget` and `--trace` (TTRACE events for
 `GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
 what each one passes.
@@ -215,6 +218,7 @@ The launcher sets `STRATA_METAL_IQ3S_K1=1`, `STRATA_NEON_DOT_ROWS=1` and `STRATA
 starting to turn it off. Before it starts the server, it builds the optional `_fast_stream` extension when the Mac has
 a C compiler (`terminal/serve/build_fast_stream.py`); without one, the server streams through plain Python as before.
 A `strata-poly` that does not know `--basinkv-pool-mib` gets the BasinKV options without it.
+A `strata-poly` that does not advertise Metal `nvfp4` support in `--help` falls back from `--kv nvfp4` to `--kv q8_0`.
 
 The engine's PLE table switches: `--ple-direct` reads the table's rows from disk, `--ple-mmap` maps the table (the
 default). `STRATA_PLE_DIRECT=1`, `0` or `auto` sets the same when no flag is given; `auto` reads from disk when the
@@ -692,8 +696,6 @@ omitted; passing `--prompt-batch 1024` or setting `STRATA_METAL_AUTOTUNE=0` keep
   autotuned default. Use `0` for eight rows or `all` to test every supported shape.
 - On Apple10, `STRATA_METAL_SMALL_N_MMVQ` selects vector products for small outputs during batched steps.
   With autotune the output limit is 4096. Set it to `0` to disable it or supply a limit from 256 to 16384.
-- `STRATA_METAL_STEP_MOE_CARD=1` lets a 32-row step route experts on the GPU when all experts are cached
-  and the buffers fit. This option is off by default.
 - For tests, `STRATA_METAL_TEST_GPU_CORES` overrides the detected core count. Use a positive integer up to 512.
 
 ### Long prompts on Metal
@@ -731,14 +733,12 @@ You can turn each feature off separately.
   limits disk-only experts per layer to 16 by default. `STRATA_POLY_SME_MAX_REQ` limits
   the short-prompt policy to 1024 tokens by default. Zero removes that length limit.
 - `STRATA_METAL_BASINKV_QSA_PREFILL` controls QSA-sparse BasinKV prefill for Qwen4 on Metal when
-  `--basinkv --basinkv-qsa` is active. It is on by default (`auto` / `1` / `on` / `true` / `yes`):
-  for chunks past the 4,096-token staging window, it selects past cold blocks with the QSA indexer
-  while keeping the sink, local context and current pack. Prompts up to 4,096 tokens stay exact.
-  On a 16 GiB Apple M4 with `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` at 64.8K tokens, this raised prefill
-  from 244.3 to 387.0 tok/s (+58.4%), lowered peak physical memory from 8,710 to 8,343 MiB with
-  0 swapouts, and matched exact dense output (3/3 needle recall). Set
-  `STRATA_METAL_BASINKV_QSA_PREFILL=0` (or `off` / `false` / `no`) to restore exact dense BasinKV
-  prefill.
+  `--basinkv --basinkv-qsa` is active. It is off by default (unset, `auto`, `0`, `off`, `false`,
+  or `no`) because 8-probe block selection degrades multi-key recall on long contexts (such as
+  NVIDIA RULER). Set `STRATA_METAL_BASINKV_QSA_PREFILL=1` (or `on` / `true` / `yes`) to opt in
+  to QSA-sparse prefill past the 4,096-token staging window while keeping the sink, local
+  context, and current pack. For smaller KV memory on Qwen4 with native per-token QSA accuracy,
+  prefer `--kv nvfp4`.
 - `STRATA_METAL_MAX_READ_MIB` caps the host residual buffer used for multi-batch prompt reads on
   Metal. The default (`auto`) uses `total_ram / 64`, clamped to 64..2048 MiB (so 128 GiB and above
   stay at 2048 MiB). Set `0` to keep the full 2048 MiB cap, or an integer in 64..2048 MiB.
@@ -768,9 +768,9 @@ weights and activations, so answers can change. Set either mode to `0` to turn i
   Eligible INT8 batches take priority over automatic MPP routing.
   `STRATA_METAL_MOE_I8_MIN_ROWS` defaults to 128 rows per expert. Positive values
   below 64 count as 64. Zero disables the INT8 split.
-- For testing, `STRATA_METAL_DENSE_I8_FORCE=1` and `STRATA_METAL_MOE_I8_FORCE=1`
-  bypass the Apple10 check for their respective modes. Both default to `0`.
-  They still require a mode to be selected and Metal 4 matrix support.
+- For testing, `STRATA_METAL_MOE_I8_FORCE=1` bypasses the Apple10 check for MoE
+  INT8 mode. It defaults to `0` and still requires a mode to be selected and
+  Metal 4 matrix support.
 
 ### Compare two builds on a 5,000-token prompt
 

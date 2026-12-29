@@ -4,7 +4,9 @@
 // name, a CUDA block a work-group and a warp a sub-group of 32, with the sums in the same order, except attend(),
 // which is a flash-decoding kernel of its own (see there).
 #include "dev.hpp"
+#include "xe.hpp"
 #include "q4_split_view.hpp"
+#include "poly_env.hpp"
 
 #include "strata/poly/kernels.hpp"
 
@@ -67,6 +69,68 @@ void gemv_rows(const W* w, const float* x, float* y, int n_in, int n_out, int ro
     });
 }
 
+// gemv_rows() for a window of up to R tokens and P outputs a work-group, one barrier for all their sums: thread t
+// adds w[i] * x[i] for i = t, t + T, ... for each output and token, as gemv_rows() does, and each sum is then its
+// warps' warp_sum()s added warp 0 first, as block_sum() adds them, so the same bits.  The weights are read once for
+// the window (gemv_rows(): once every 4 tokens), each token's input once for P outputs (gemv_rows(): once an output),
+// and the 4 block_sum()s' 8 barriers become 1.  Needs P | rows_per_x (the P outputs share a token's input).
+// STRATA_SYCL_GEMV_ROWSP=0 runs gemv_rows(); q4 tests force it with gemv_rowsp_force().
+int g_gemv_rowsp_force = -1;
+bool gemv_rowsp_on() {
+    if (g_gemv_rowsp_force >= 0) return g_gemv_rowsp_force == 1;
+    static const bool on = env::env_flag_default("STRATA_SYCL_GEMV_ROWSP", true);
+    return on;
+}
+template <class W, int R, int P>
+void gemv_rowsp(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+    const int nwarp = threads / WARP;
+    with_local(stream, grid((n_out + P - 1) / P, (rows + R - 1) / R, 1, threads), size_t(P) * R * 32,
+               [=](sycl::nd_item<3> it, float* part) {
+        const Cu c{it};
+        const int o0 = c.bx() * P, np = n_out - o0 < P ? n_out - o0 : P;
+        const int tok0 = c.by() * R, nr = rows - tok0 < R ? rows - tok0 : R;
+        const size_t x_tok = size_t(n_out / rows_per_x) * n_in;
+        const float* x0 = x + (size_t(tok0) * size_t(n_out / rows_per_x) + size_t(o0 / rows_per_x)) * n_in;
+        float acc[P][R];
+#pragma unroll
+        for (int p = 0; p < P; ++p)
+#pragma unroll
+            for (int t = 0; t < R; ++t) acc[p][t] = 0.0f;
+        for (int i = c.tx(); i < n_in; i += c.dx()) {
+            float xv[R];
+#pragma unroll
+            for (int t = 0; t < R; ++t) xv[t] = t < nr ? x0[size_t(t) * x_tok + i] : 0.0f;
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                if (p < np) {
+                    const float wv = ldw(w + size_t(o0 + p) * n_in, i);
+#pragma unroll
+                    for (int t = 0; t < R; ++t)
+                        if (t < nr) acc[p][t] += wv * xv[t];
+                }
+            }
+        }
+        const int tid = (int) it.get_local_linear_id();
+#pragma unroll
+        for (int p = 0; p < P; ++p)
+#pragma unroll
+            for (int t = 0; t < R; ++t) {
+                const float ws = warp_sum(acc[p][t]);
+                if ((tid & 31) == 0) part[(p * R + t) * 32 + (tid >> 5)] = ws;
+            }
+        sync_block(it);
+        for (int j = tid; j < P * R; j += c.dx()) {   // (fewer threads than sums: 32 for short inputs)
+            const int p = j / R, t = j % R;
+            if (p < np && t < nr) {
+                float s = 0.0f;
+                for (int k = 0; k < nwarp; ++k) s += part[j * 32 + k];
+                y[size_t(tok0 + t) * n_out + o0 + p] = s;
+            }
+        }
+    });
+}
+
 // One token's gemv() with a sub-group of 32 an output, 8 outputs a work-group, and no local memory or barrier; with two
 // matrices (gemv_pair()) both in one launch, the second's outputs after the first's.  The sums are gemv()'s: gemv() has
 // T threads an output (32 or sum_threads(n_in)), thread t adds w[i] * x[i] for i = t, t + T, ... and block_sum() then
@@ -75,8 +139,7 @@ void gemv_rows(const W* w, const float* x, float* y, int n_in, int n_out, int ro
 // a work-group of up to 1,024 items and two barriers on an output: Qwen4's router (2048 x 256, BF16) took 19.5 us a
 // launch on an Arc B390, against 9.2 us to read its weights.  STRATA_SYCL_GEMV_SG=0 runs gemv() (read at each call).
 bool gemv_sg_on() {
-    const char* v = std::getenv("STRATA_SYCL_GEMV_SG");
-    return !(v && v[0] == '0');
+    return env::env_flag_default("STRATA_SYCL_GEMV_SG", true);
 }
 constexpr int kSgOuts = 8;
 template <class W, int NW>
@@ -188,8 +251,30 @@ void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_pe
     // a wide matrix faster (2048 x 8192 BF16: one token 459 -> 327 us, two 645 -> 433), but leaves few outputs to few
     // sub-groups (2048 x 1: 4.0 -> 19.5 us; 2048 x 128 BF16: 11.2 -> 13.7) and, a window's tokens 4 a work-group, loses
     // to gemv_rows() below 2048 outputs (2048 x 512 BF16, 2 tokens: 47.5 against 50.9 us).
-    static const bool pick = [] { const char* e = std::getenv("STRATA_SYCL_GEMV_PICK"); return !(e && e[0] == '0'); }();
+    static const bool pick = env::env_flag_default("STRATA_SYCL_GEMV_PICK", true);
     if (rows > 1) {
+        // Below 2048 outputs, up to 8 tokens: gemv_rowsp() with 2 outputs a work-group (1 where a token's input is
+        // shared by an odd number of outputs).  On an Arc B390 (poly_tests/gemv_rows_test.cpp): 2048 x 256, 4 tokens
+        // 32.4 -> 16.8 us, 8 58.7 -> 27.1; 2048 x 512 BF16, 4 57.6 -> 28.4, 8 110.5 -> 50.3 (4 or 8 outputs a
+        // work-group were slower than 2 at these sizes).
+        if (gemv_rowsp_on() && n_out < 2048 && rows <= 8) {
+            const bool two = rows_per_x % 2 == 0;
+            if (rows <= 4) return two ? gemv_rowsp<W, 4, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream)
+                                      : gemv_rowsp<W, 4, 1>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+            if (rows <= 6) return two ? gemv_rowsp<W, 6, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream)
+                                      : gemv_rowsp<W, 6, 1>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+            return two ? gemv_rowsp<W, 8, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream)
+                       : gemv_rowsp<W, 8, 1>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+        }
+        // From 2048 outputs, 4 to 8 tokens: gemv_rowsp() with 2 outputs a work-group reads the weights once for the
+        // window (gemv_sg_rows(): once every 4 tokens).  On an Arc B390 (poly_tests/gemv_rows_test.cpp, weights from
+        // DRAM): 2048 x 10240 BF16, 4 tokens 777 -> 625 us, 5 1217 -> 1046, 8 1518 -> 1064; 2048 x 2048, 8 287 -> 189.
+        // At 2 and 3 tokens the sub-group kernel stays (2 tokens: 526 against 617 us).
+        if (gemv_rowsp_on() && n_out >= 2048 && rows >= 4 && rows <= 8 && rows_per_x % 2 == 0) {
+            if (rows == 4) return gemv_rowsp<W, 4, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+            if (rows <= 6) return gemv_rowsp<W, 6, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+            return gemv_rowsp<W, 8, 2>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+        }
         if (pick && n_out >= 2048 && gemv_sg_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream)) return;
         return gemv_rows(w, x, y, n_in, n_out, rows_per_x, rows, stream);
     }
@@ -238,6 +323,8 @@ int sum_threads(int n) {
 void* blas_create(void* stream) { return stream ? stream : reinterpret_cast<void*>(uintptr_t(1)); }
 void blas_destroy(void*) {}
 
+// For poly_tests/gemv_rows_test.cpp: 1 or 0 takes gemv_rowsp() or gemv_rows() whatever the environment says; -1 follows it
+void gemv_rowsp_force(int v) { g_gemv_rowsp_force = v; }
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     gemv(w, x, y, n_in, n_out, rows_per_x, rows, stream);
 }
@@ -478,7 +565,7 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
             for (int i = c.tx(); i < n; i += c.dx()) {
                 const float v = x[i];
                 if (v == m) best = sycl::min(best, i);
-                if (v > m - 20.0f) sum += sycl::exp(v - m);
+                if (v - m > -20.0f) sum += sycl::exp(v - m);
             }
             for (int o = WARP / 2; o > 0; o >>= 1) best = sycl::min(best, shfl_xor(best, o));
             if ((c.tx() & 31) == 0) first[c.tx() >> 5] = best;
@@ -823,15 +910,11 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
     });
 }
 
-inline bool gdn_chunk_on() {
+inline bool gdn_chunk_on(const sycl::device& d) {
     // STRATA_SYCL_GDN_CHUNK=0: the token-by-token recurrence (float sums) for prompt batches too.  The chunked scan's
-    // products are tf32; on the Arc B390 it took a 4096-token prompt's TTFT from 3.76 to 3.41 s (resident service), with
-    // the same top token as llama.cpp on every row compared and KL within 10% of the recurrence's.
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_GDN_CHUNK");
-        return !(v && v[0] == '0');
-    }();
-    return on;
+    // products are tf32 on SG16 XMX (nsize == 16), so #775 also gates it off on Alchemist (DG2 / SG8 XMX).
+    static const bool env_on = env::env_flag_default("STRATA_SYCL_GDN_CHUNK", true);
+    return env_on && strata::poly::xe::has_2d_block_io(d);
 }
 
 }  // namespace
@@ -938,7 +1021,7 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
             for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[k];
         });
     };
-    if (dim == GD && !snap && rows >= GC && gdn_chunk_on())
+    if (dim == GD && !snap && rows >= GC && gdn_chunk_on(q(stream).q.get_device()))
         gdn_chunked(qkv, decay, share, s, out, n_head, k_heads, rows, stream);
     else switch (dim / WARP) {
     case 1: update(std::integral_constant<int, 1>{}); break;
@@ -1339,8 +1422,7 @@ void attend_dec_kernel(const float* q, const uint16_t* kc, const uint16_t* vc, l
 }
 
 bool attend_dec_on() {   // read at each call: attend_test compares both paths in one process
-    const char* v = std::getenv("STRATA_SYCL_ATTN_DEC");
-    return !(v && v[0] == '0');
+    return env::env_flag_default("STRATA_SYCL_ATTN_DEC", true);
 }
 
 }  // namespace
